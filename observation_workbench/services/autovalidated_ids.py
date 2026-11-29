@@ -45,6 +45,7 @@ from observation_workbench.services.bulk_disagree import (
     current_user_has_taxon,
     is_auth_failure_error,
     observation_finished_at_target,
+    observation_matches_target_taxon,
     post_bulk_disagreement,
     taxon_is_strict_ancestor,
 )
@@ -759,6 +760,7 @@ def plan_autovalidated_id_candidates(
     max_observations: int = 200,
     per_page: int = 200,
     scan_mode: str = "continue",
+    skip_matching_consensus: bool = False,
     is_cancelled: Optional[Callable[[], bool]] = None,
     progress: Optional[Callable[[int, int], None]] = None,
 ) -> BulkDisagreePlanResult:
@@ -771,6 +773,9 @@ def plan_autovalidated_id_candidates(
         raise ValueError("Unknown autovalidated scan mode")
     query = autovalidated_query(observation_query)
     scope = autovalidated_scan_scope(login, query)
+    if not skip_matching_consensus:
+        # Revisit IDs previously skipped under the stricter eligibility rule.
+        scope += "|include-matching-below-research"
     db = loader._db
     resolver = TaxonNameResolver(loader._client, is_cancelled=is_cancelled)
     candidates: List[BulkDisagreeCandidate] = []
@@ -782,7 +787,9 @@ def plan_autovalidated_id_candidates(
         return bool(is_cancelled and is_cancelled())
 
     def process(observations: list[StudyObservation], *, fresh: bool) -> None:
-        shortlist = _shortlist_page(observations, loader, stats)
+        shortlist = _shortlist_page(
+            observations, loader, stats, skip_matching_consensus=skip_matching_consensus
+        )
         shortlisted_ids = {obs.obs_id for obs, _ in shortlist}
         for obs in observations:
             if obs.obs_id not in shortlisted_ids:
@@ -806,6 +813,7 @@ def plan_autovalidated_id_candidates(
                     page=1,
                     is_cancelled=is_cancelled,
                     scan_scope=scope,
+                    skip_matching_consensus=skip_matching_consensus,
                 )
             )
             return
@@ -821,6 +829,7 @@ def plan_autovalidated_id_candidates(
                 login=login,
                 report_unresolved_names=report_unresolved_names,
                 stats=stats,
+                skip_matching_consensus=skip_matching_consensus,
             )
             if candidate is not None:
                 candidates.append(candidate)
@@ -929,6 +938,8 @@ def _shortlist_page(
     page_observations: List[StudyObservation],
     loader: StudyLoader,
     stats: AutovalidatedPlanStats,
+    *,
+    skip_matching_consensus: bool = False,
 ) -> List[Tuple[StudyObservation, str]]:
     """Cheaply reject the search results that plainly need no identification."""
     shortlist: List[Tuple[StudyObservation, str]] = []
@@ -946,13 +957,12 @@ def _shortlist_page(
         if not suggested:
             stats.skipped_no_suggested_name += 1
             continue
-        # Search payloads carry no community taxon object, only the observation
-        # taxon. A name match there is enough to reject the observation outright;
-        # everything else is decided on the authenticated re-read below.
         current = consensus_taxon(obs)
-        if current is not None and normalize_taxon_name(
-            current.name
-        ) == normalize_taxon_name(suggested):
+        if (
+            (skip_matching_consensus or obs.quality_grade.casefold() == "research")
+            and current is not None
+            and normalize_taxon_name(current.name) == normalize_taxon_name(suggested)
+        ):
             stats.skipped_consensus_already_matches += 1
             continue
         shortlist.append((obs, suggested))
@@ -1002,6 +1012,7 @@ def _candidates_from_refresh(
     page: int,
     is_cancelled: Optional[Callable[[], bool]],
     scan_scope: str = "",
+    skip_matching_consensus: bool = False,
 ) -> List[BulkDisagreeCandidate]:
     """Re-read the resolved observations and build the candidates worth posting."""
     pending_ids = list(resolved)
@@ -1041,6 +1052,7 @@ def _candidates_from_refresh(
             login=login,
             report_unresolved_names=report_unresolved_names,
             stats=stats,
+            skip_matching_consensus=skip_matching_consensus,
         )
         if candidate is not None:
             candidates.append(candidate)
@@ -1056,6 +1068,7 @@ def _candidate_from_refreshed(
     login: str,
     report_unresolved_names: bool,
     stats: AutovalidatedPlanStats,
+    skip_matching_consensus: bool = False,
 ) -> Optional[BulkDisagreeCandidate]:
     """Re-check every precondition against the fresh read and build a candidate."""
     if not (fresh.dna_barcode_its or "").strip():
@@ -1083,11 +1096,11 @@ def _candidate_from_refreshed(
         return None
 
     current = consensus_taxon(fresh)
-    if current is not None and current.taxon_id == suggested_taxon.taxon_id:
+    if observation_finished_at_target(fresh, suggested_taxon.taxon_id) or (
+        skip_matching_consensus
+        and observation_matches_target_taxon(fresh, suggested_taxon.taxon_id)
+    ):
         stats.skipped_consensus_already_matches += 1
-        return None
-    if observation_finished_at_target(fresh, suggested_taxon.taxon_id):
-        stats.skipped_already_target += 1
         return None
     if current_user_has_taxon(fresh, login, suggested_taxon.taxon_id):
         stats.skipped_already_target += 1
@@ -1166,6 +1179,7 @@ def post_autovalidated_identification(
     guard_later_conflicting_identification: bool = True,
     guard_comments_since_autovalidation: bool = True,
     human_review_acknowledged: bool = False,
+    skip_matching_consensus: bool = False,
 ) -> BulkDisagreeResult:
     """Re-verify the autovalidation, then post through the shared identification path.
 
@@ -1239,14 +1253,18 @@ def post_autovalidated_identification(
             refreshed_observation=verified,
         )
 
-    current = consensus_taxon(verified)
-    if current is not None and current.taxon_id == candidate.target_taxon_id:
+    def matching_consensus_skip_reason(obs: StudyObservation) -> str:
+        if skip_matching_consensus and observation_matches_target_taxon(
+            obs, candidate.target_taxon_id
+        ):
+            return f"The consensus is already {candidate.target_taxon_name}."
+        return ""
+
+    reason = matching_consensus_skip_reason(verified)
+    if reason:
         return BulkDisagreeResult(
             "skipped",
-            (
-                f"The consensus is already {candidate.target_taxon_name}; "
-                "no identification was added."
-            ),
+            reason,
             candidate=candidate,
             refreshed_observation=verified,
         )
@@ -1272,6 +1290,6 @@ def post_autovalidated_identification(
         refreshed_skip_reason=lambda obs: (
             "You identified this observation after autovalidation; no identification was added."
             if identified_after_autovalidation(obs, login)
-            else ""
+            else matching_consensus_skip_reason(obs)
         ),
     )

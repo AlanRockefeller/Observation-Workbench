@@ -205,7 +205,7 @@ The same menu also exposes:
 
 - Agree to provisional IDs, which opens a guided review flow with optional pauses
 - Bulk disagree to taxon from URL, which opens a separate supervised corrective-ID workflow
-- Apply autovalidated identifications, which posts MycoMap's automated sequence IDs where the consensus has not caught up
+- Apply autovalidated identifications, which posts MycoMap's automated sequence IDs where the consensus differs or the observation is below Research Grade
 - Propose a name to observation numbers, for a typed list of observations
 
 ### Automatic Provisional Identifications
@@ -278,7 +278,11 @@ Use **Action -> Apply autovalidated identifications...** after authenticating. M
 sequence autovalidator writes the identification it inferred into an observation field and
 leaves a fixed comment from `@stevilkinevil`, but it never posts an identification, so the
 community consensus often lags behind the autovalidated name. This workflow finds those
-observations and lets you post the missing identifications.
+observations and lets you post the missing identifications. By default, it also
+includes matching observations below Research Grade that can receive a supporting
+identification. Check **Skip observations that already match the autovalidated name**
+to skip matches at any quality grade. Each checkbox setting keeps its own scan
+position and pending reviews.
 
 Discovery filters on the `ID Update Needed` observation field, which the autovalidator sets
 on every record it processes and which the observer flips to `Yes` to contest the automated
@@ -315,8 +319,9 @@ refining to a descendant, or a same-rank correction, is posted as a plain ID. Pr
 photo browsing, per-observation skipping, the permanent skip list, delays, and dry run all
 work exactly as in the bulk disagree workflow. Immediately before each post, the observation
 is refreshed and re-checked: it must still carry a DNA Barcode ITS sequence and the
-autovalidation comment, its autovalidated name must still be the one planned, and its
-consensus must still differ from it. An observer changing `ID Update Needed` to `Yes` also
+autovalidation comment, its autovalidated name must still be the one planned, and
+matching observations must still qualify under the selected checkbox setting and
+quality grade. An observer changing `ID Update Needed` to `Yes` also
 excludes a pending observation when it is restored or refreshed before posting.
 
 During execution, observations with later human discussion or a later, still-current

@@ -558,7 +558,7 @@ class _AutovalidatedIdPlanSignals(QObject):
 
 
 class _AutovalidatedIdPlanWorker(QRunnable):
-    """Scan for autovalidated observations whose consensus lags the automated ID."""
+    """Scan for autovalidated observations that can benefit from an identification."""
 
     def __init__(
         self,
@@ -591,6 +591,7 @@ class _AutovalidatedIdPlanWorker(QRunnable):
                 ),
                 max_observations=self.options["max_observations"],
                 scan_mode=self.options.get("scan_mode", "continue"),
+                skip_matching_consensus=self.options.get("skip_matching_consensus", False),
                 is_cancelled=lambda: self.get_gen() != self.generation,
                 progress=lambda seen, total: self.signals.progress.emit(seen, total),
             )
@@ -703,6 +704,7 @@ class _BulkDisagreePostWorker(QRunnable):
             )
             if post is post_autovalidated_identification:
                 post_kwargs.update(
+                    skip_matching_consensus=self.options.get("skip_matching_consensus", False),
                     guard_later_conflicting_identification=self.options.get(
                         "guard_later_conflicting_identification", True
                     ),
@@ -1834,8 +1836,8 @@ class MainWindow(QMainWindow):
         action_menu.addAction(act_bulk_provisional)
         act_autovalidated = QAction("Apply autovalidated identifications…", self)
         act_autovalidated.setToolTip(
-            "Find DNA-barcoded observations that MycoMap autovalidated but whose "
-            "consensus is not yet the autovalidated name, then review and post them"
+            "Review and post MycoMap autovalidated identifications, including "
+            "supporting IDs for matching observations below Research Grade"
         )
         act_autovalidated.triggered.connect(self._start_autovalidated_ids_setup)
         action_menu.addAction(act_autovalidated)
@@ -5657,6 +5659,7 @@ class MainWindow(QMainWindow):
             "url": self._settings.autovalidated_ids_url,
             "comment": self._settings.autovalidated_ids_comment,
             "max_observations": self._settings.autovalidated_ids_max_observations,
+            "skip_matching_consensus": self._settings.autovalidated_ids_skip_matching_consensus,
             "skip_unresolved_names": self._settings.autovalidated_ids_skip_unresolved_names,
             "delay_min_seconds": self._settings.autovalidated_ids_delay_min_seconds,
             "delay_max_seconds": self._settings.autovalidated_ids_delay_max_seconds,
@@ -5668,6 +5671,9 @@ class MainWindow(QMainWindow):
         self._settings.autovalidated_ids_url = dlg.narrowing_url()
         self._settings.autovalidated_ids_comment = dlg.comment()
         self._settings.autovalidated_ids_max_observations = dlg.max_observations()
+        self._settings.autovalidated_ids_skip_matching_consensus = (
+            dlg.skip_matching_consensus()
+        )
         self._settings.autovalidated_ids_skip_unresolved_names = (
             dlg.skip_unresolved_names()
         )
@@ -5712,6 +5718,7 @@ class MainWindow(QMainWindow):
             "require_source_taxon_match": False,
             "max_observations": dlg.max_observations(),
             "scan_mode": dlg.scan_mode(),
+            "skip_matching_consensus": dlg.skip_matching_consensus(),
             "skip_unresolved_names": dlg.skip_unresolved_names(),
             "observation_query": dlg.observation_query(),
             "dqa_vote_requested": False,

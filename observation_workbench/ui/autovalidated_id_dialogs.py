@@ -73,8 +73,8 @@ class AutovalidatedIdSetupDialog(QDialog):
 
         intro = QLabel(
             "Finds observations that carry a DNA Barcode ITS sequence and an "
-            f"automated identification comment from @{AUTOVALIDATOR_LOGIN}, but whose "
-            "community consensus is not yet the autovalidated name. The name is read "
+            f"automated identification comment from @{AUTOVALIDATOR_LOGIN}. It includes "
+            "matching identifications below Research Grade by default. The name is read "
             "from the observation's Species Name Override field, falling back to "
             "Provisional Species Name, and is matched to an iNaturalist taxon by exact "
             "name only — a near miss is never accepted. Observations whose observer "
@@ -139,6 +139,15 @@ class AutovalidatedIdSetupDialog(QDialog):
         scan_row.addWidget(self._max_spin)
         scan_row.addStretch(1)
         layout.addLayout(scan_row)
+
+        self._skip_matching_consensus_cb = QCheckBox(
+            "Skip observations that already match the autovalidated name"
+        )
+        self._skip_matching_consensus_cb.setToolTip(
+            "Skip matching observations at any quality grade. With this unchecked, "
+            "matching observations below Research Grade can receive a supporting ID."
+        )
+        layout.addWidget(self._skip_matching_consensus_cb)
 
         self._skip_unresolved_cb = QCheckBox(
             "Skip observations whose autovalidated name is not on iNaturalist yet"
@@ -224,6 +233,9 @@ class AutovalidatedIdSetupDialog(QDialog):
     def max_observations(self) -> int:
         return self._max_spin.value()
 
+    def skip_matching_consensus(self) -> bool:
+        return self._skip_matching_consensus_cb.isChecked()
+
     def skip_unresolved_names(self) -> bool:
         return self._skip_unresolved_cb.isChecked()
 
@@ -253,6 +265,9 @@ class AutovalidatedIdSetupDialog(QDialog):
                     MAX_SCAN_LIMIT, _int_default(defaults.get("max_observations"), 200)
                 ),
             )
+        )
+        self._skip_matching_consensus_cb.setChecked(
+            _bool_default(defaults.get("skip_matching_consensus"), False)
         )
         self._skip_unresolved_cb.setChecked(
             _bool_default(defaults.get("skip_unresolved_names"), True)
