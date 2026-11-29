@@ -476,6 +476,16 @@ class AppSettings:
         self._s.setValue("autovalidated_ids/max_observations", int(v))
 
     @property
+    def autovalidated_ids_skip_matching_consensus(self) -> bool:
+        return self._s.value(
+            "autovalidated_ids/skip_matching_consensus", False, type=bool
+        )
+
+    @autovalidated_ids_skip_matching_consensus.setter
+    def autovalidated_ids_skip_matching_consensus(self, v: bool) -> None:
+        self._s.setValue("autovalidated_ids/skip_matching_consensus", v)
+
+    @property
     def autovalidated_ids_skip_unresolved_names(self) -> bool:
         return self._s.value(
             "autovalidated_ids/skip_unresolved_names", True, type=bool
