@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import logging
 import queue
+import shutil
 import threading
 import time
 from collections import OrderedDict, deque
@@ -12,7 +13,15 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from PySide6.QtCore import QEvent, QObject, QRunnable, QSize, Qt, QThreadPool, Signal
+from PySide6.QtCore import (
+    QEvent,
+    QObject,
+    QRunnable,
+    QSize,
+    Qt,
+    QThreadPool,
+    Signal,
+)
 from PySide6.QtGui import QAction, QFont, QIcon, QKeyEvent, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -42,7 +51,13 @@ from PySide6.QtWidgets import (
 from observation_workbench.api.client import INatClient
 from observation_workbench.api.mycomap_vision import MycomapVisionClient
 from observation_workbench.api.parsers import parse_observation
-from observation_workbench.models import StudyTaxon
+from observation_workbench.models import StudyObservation, StudyPhoto, StudyTaxon
+from observation_workbench.services.codex_identification import (
+    CodexCancellation,
+    CodexIdentification,
+    CodexIdentificationError,
+    identify_with_codex,
+)
 from observation_workbench.services.identify_action_presentation import (
     compact_observation_action_text,
     describe_cancelled_conflicting_actions,
@@ -71,6 +86,7 @@ from observation_workbench.services.vision_taxonomy import (
     resolve_vision_taxa,
 )
 from observation_workbench.storage.settings import AppSettings
+from observation_workbench.ui.codex_identification_panel import CodexIdentificationPanel
 from observation_workbench.ui.identify_add_id_dialog import IdentifyAddIDDialog
 from observation_workbench.ui.identify_captive_dialog import IdentifyCaptiveDialog
 from observation_workbench.ui.identify_comment_dialog import IdentifyCommentDialog
@@ -149,12 +165,12 @@ class _PhaseTimer:
 class _DaemonTaskPool:
     """Small bounded daemon pool for long calls that must not delay shutdown."""
 
-    def __init__(self, max_workers: int) -> None:
+    def __init__(self, name: str, max_workers: int) -> None:
         self._tasks: queue.Queue[QRunnable] = queue.Queue()
         self._threads = [
             threading.Thread(
                 target=self._run,
-                name=f"mycomap-vision-{index + 1}",
+                name=f"{name}-{index + 1}",
                 daemon=True,
             )
             for index in range(max_workers)
@@ -187,7 +203,8 @@ class _DaemonTaskPool:
 # so image loading, detail refreshes, autocomplete, and application shutdown do
 # not queue behind a burst of Vision requests. Daemon workers let an in-flight
 # HTTP call finish without holding process shutdown open.
-_MYCOMAP_VISION_POOL = _DaemonTaskPool(max_workers=2)
+_MYCOMAP_VISION_POOL = _DaemonTaskPool("mycomap-vision", max_workers=2)
+_CODEX_IDENTIFICATION_POOL = _DaemonTaskPool("codex-identification", max_workers=2)
 
 
 def clear_pending_mycomap_vision_requests() -> None:
@@ -271,6 +288,60 @@ class _MycomapVisionWorker(QRunnable):
             self.signals.loaded.emit(self._observation_id, result)
         except Exception as exc:
             self.signals.failed.emit(self._observation_id, exc)
+
+
+class _CodexIdentificationSignals(QObject):
+    finished = Signal(int, object, str)
+
+
+class _CodexIdentificationWorker(QRunnable):
+    def __init__(
+        self,
+        executable: str,
+        observation: StudyObservation,
+        photo: StudyPhoto,
+        client: INatClient,
+        cache: ImageCache,
+        cancelled: CodexCancellation,
+    ) -> None:
+        super().__init__()
+        self._executable = executable
+        self._observation = observation
+        self._photo = photo
+        self._client = client
+        self._cache = cache
+        self._cancelled = cancelled
+        self.signals = _CodexIdentificationSignals()
+
+    def run(self) -> None:
+        if self._cancelled.is_set():
+            return
+        try:
+            result = identify_with_codex(
+                self._executable,
+                self._observation,
+                self._photo,
+                self._client,
+                self._cache,
+                self._cancelled,
+            )
+        except CodexIdentificationError as exc:
+            self.signals.finished.emit(self._observation.obs_id, None, str(exc))
+        except OSError:
+            self.signals.finished.emit(
+                self._observation.obs_id,
+                None,
+                "Could not start or prepare the Codex CLI.",
+            )
+        # Return the queue item even on unexpected failures.
+        except Exception:  # noqa: BLE001
+            self.signals.finished.emit(
+                self._observation.obs_id,
+                None,
+                "Could not prepare a Codex identification.",
+            )
+        else:
+            self.signals.finished.emit(self._observation.obs_id, result, "")
 
 
 class _VisionTaxonomySignals(QObject):
@@ -424,6 +495,7 @@ class IdentifyWindow(QMainWindow):
         self._session = session
         self._settings = settings
         self._client = client
+        self._cache = cache
         self._read_auth_provider = read_auth_provider
         self._action_manager = action_manager
         self._closed = False
@@ -487,6 +559,10 @@ class IdentifyWindow(QMainWindow):
         self._vision_family_generations: dict[int, int] = {}
         self._vision_family_pending_generations: dict[int, int] = {}
         self._vision_family_live_signals: set[_VisionTaxonomySignals] = set()
+        self._codex_results: dict[int, CodexIdentification] = {}
+        self._codex_errors: dict[int, str] = {}
+        self._codex_live_signals: set[_CodexIdentificationSignals] = set()
+        self._codex_cancelled = CodexCancellation()
 
         self.setWindowTitle("iNaturalist Identify")
         # Fungal names for instant Add ID suggestions; loads/refreshes off-thread.
@@ -626,6 +702,12 @@ class IdentifyWindow(QMainWindow):
         )
         self._vision_panel.top_name_requested.connect(self._apply_vision_top_name)
         right_layout.addWidget(self._vision_panel, 0)
+        self._codex_panel = CodexIdentificationPanel(right_side)
+        self._codex_panel.suggestion_requested.connect(self._apply_vision_top_name)
+        self._codex_panel.id_comment_requested.connect(
+            lambda body: self._copy_vision_results_to_id_comment(body, source="Codex")
+        )
+        right_layout.addWidget(self._codex_panel, 0)
         self._splitter.addWidget(right_side)
         self._splitter.setSizes([900, 300])
         self.setCentralWidget(self._splitter)
@@ -642,7 +724,7 @@ class IdentifyWindow(QMainWindow):
         self._agree_action.triggered.connect(self._start_agree)
         toolbar.addAction(self._agree_action)
         self._comment_action = QAction("Comment", self)
-        self._comment_action.setToolTip("Add a comment (C)")
+        self._comment_action.setToolTip("Add a comment (Shift+C)")
         self._comment_action.triggered.connect(self._open_comment)
         toolbar.addAction(self._comment_action)
         self._reviewed_action = QAction("Reviewed", self)
@@ -659,6 +741,12 @@ class IdentifyWindow(QMainWindow):
         )
         self._vision_action.triggered.connect(self._request_mycomap_vision)
         toolbar.addAction(self._vision_action)
+        self._codex_action = QAction("Codex", self)
+        self._codex_action.setToolTip(
+            "Send observation photos and context to signed-in Codex, then advance (C)"
+        )
+        self._codex_action.triggered.connect(self._request_codex_identification)
+        toolbar.addAction(self._codex_action)
         toolbar_spacer = QWidget(toolbar)
         toolbar_spacer.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
@@ -669,6 +757,7 @@ class IdentifyWindow(QMainWindow):
         self._shortcuts_action.triggered.connect(self._show_shortcuts)
         toolbar.addAction(self._shortcuts_action)
         self._refresh_action_entry_availability()
+        self._update_vision_action_availability()
 
         self._network_label = QLabel("Network: normal", self)
         self._network_details_button = QPushButton("Details…", self)
@@ -720,10 +809,9 @@ class IdentifyWindow(QMainWindow):
         self._info_tab.set_observation(observation)
         timer.mark("info")
         self._update_vision_panel(observation.obs_id)
+        self._update_codex_panel(observation.obs_id)
         self._vision_ready_ids.discard(observation.obs_id)
-        self._vision_action.setEnabled(
-            observation.obs_id not in self._vision_pending_items
-        )
+        self._update_vision_action_availability()
         timer.mark("vision")
         self._refresh_action_entry_availability()
         timer.mark("availability")
@@ -961,7 +1049,6 @@ class IdentifyWindow(QMainWindow):
         if observation_id in self._vision_pending_items:
             return
 
-        self._vision_pending_items[observation_id] = item
         self._vision_results.pop(observation_id, None)
         self._vision_errors.pop(observation_id, None)
         self._vision_family_results.pop(observation_id, None)
@@ -983,22 +1070,7 @@ class IdentifyWindow(QMainWindow):
             )
         )
 
-        # Keep the only queue item visible while it runs: there is no next
-        # observation to advance to. Normal multi-item sessions remove it and
-        # immediately show the following item (or the previous one at the end).
-        if len(self._session.items) > 1:
-            self._session.items.pop(self._observation_index)
-            self._observation_index = min(
-                self._observation_index, len(self._session.items) - 1
-            )
-            self._photo_index = 0
-            self._selected_photo_id = None
-            self._sync_vision_queue_to_prefetcher()
-            self._show_current_observation(direction=1)
-        else:
-            self._vision_action.setEnabled(False)
-            self._vision_panel.clear_result()
-
+        self._defer_for_vision_lookup(item)
         _MYCOMAP_VISION_POOL.start(worker)
         self.statusBar().showMessage(
             f"MycoMap Vision is analyzing observation #{observation_id}; "
@@ -1015,8 +1087,7 @@ class IdentifyWindow(QMainWindow):
         error: object | None = None,
     ) -> None:
         self._vision_live_signals.discard(signals)
-        item = self._vision_pending_items.pop(int(observation_id), None)
-        if self._closed or item is None:
+        if self._closed or observation_id not in self._vision_pending_items:
             return
 
         if isinstance(result, dict):
@@ -1029,6 +1100,94 @@ class IdentifyWindow(QMainWindow):
             self._vision_results.pop(observation_id, None)
             ready_text = "returned an error"
 
+        self._complete_vision_lookup(observation_id, "MycoMap Vision", ready_text)
+
+    def _request_codex_identification(self) -> None:
+        if self._closed or not self._session.items:
+            return
+        item = self._session.items[self._observation_index]
+        observation_id = item.observation_id
+        if observation_id in self._vision_pending_items:
+            return
+        photo = self._current_photo()
+        if photo is None or not photo.url_square:
+            self.statusBar().showMessage(
+                "Select an observation photo to ask Codex.", 8000
+            )
+            return
+        executable = shutil.which("codex")
+        if executable is None:
+            QMessageBox.information(
+                self,
+                "Codex CLI needed",
+                "Install the Codex CLI on your PATH and sign in using codex login, "
+                "then press C again.",
+            )
+            return
+
+        worker = _CodexIdentificationWorker(
+            executable,
+            item.observation,
+            photo,
+            self._client,
+            self._cache,
+            self._codex_cancelled,
+        )
+        signals = worker.signals
+        self._codex_live_signals.add(signals)
+        signals.finished.connect(
+            lambda loaded_id, result, error, source=signals: (
+                self._codex_identification_finished(source, loaded_id, result, error)
+            )
+        )
+        self._codex_results.pop(observation_id, None)
+        self._codex_errors.pop(observation_id, None)
+        self._defer_for_vision_lookup(item)
+        _CODEX_IDENTIFICATION_POOL.start(worker)
+        self.statusBar().showMessage(
+            f"Codex is analyzing observation #{observation_id} in the background.", 8000
+        )
+
+    def _codex_identification_finished(
+        self,
+        signals: _CodexIdentificationSignals,
+        observation_id: int,
+        result: CodexIdentification | None,
+        error: str,
+    ) -> None:
+        self._codex_live_signals.discard(signals)
+        if self._closed or observation_id not in self._vision_pending_items:
+            return
+        if result is not None:
+            self._codex_results[observation_id] = result
+            ready_text = "results are ready"
+        else:
+            self._codex_errors[observation_id] = f"{error}\n\nPress C to try again."
+            ready_text = "returned an error"
+        self._complete_vision_lookup(observation_id, "Codex", ready_text)
+
+    def _defer_for_vision_lookup(self, item: IdentifySessionItem) -> None:
+        observation_id = item.observation_id
+        self._vision_pending_items[observation_id] = item
+        # Keep the only queue item visible when there is nowhere to advance.
+        if len(self._session.items) == 1:
+            self._update_vision_action_availability()
+            self._update_vision_panel(observation_id)
+            self._update_codex_panel(observation_id)
+            return
+        self._session.items.pop(self._observation_index)
+        self._observation_index = min(
+            self._observation_index, len(self._session.items) - 1
+        )
+        self._photo_index = 0
+        self._selected_photo_id = None
+        self._sync_vision_queue_to_prefetcher()
+        self._show_current_observation(direction=1)
+
+    def _complete_vision_lookup(
+        self, observation_id: int, source: str, ready_text: str
+    ) -> None:
+        item = self._vision_pending_items.pop(observation_id)
         existing_index = next(
             (
                 index
@@ -1049,17 +1208,37 @@ class IdentifyWindow(QMainWindow):
             next_text = ""
             if existing_index == self._observation_index:
                 self._update_vision_panel(observation_id)
-                self._vision_action.setEnabled(True)
+                self._update_codex_panel(observation_id)
+                self._update_vision_action_availability()
 
         self._update_header()
         self.statusBar().showMessage(
-            f"MycoMap Vision {ready_text} for observation #{observation_id}."
+            f"{source} {ready_text} for observation #{observation_id}."
             f"{next_text}",
             12000,
         )
 
     def _sync_vision_queue_to_prefetcher(self) -> None:
         self._prefetch.reorder_observations(self._session.observations)
+
+    def _update_vision_action_availability(self) -> None:
+        available = bool(
+            not self._closed
+            and self._session.items
+            and self._current_observation().obs_id not in self._vision_pending_items
+        )
+        self._vision_action.setEnabled(available)
+        self._codex_action.setEnabled(available)
+
+    def _update_codex_panel(self, observation_id: int) -> None:
+        result = self._codex_results.get(observation_id)
+        error = self._codex_errors.get(observation_id)
+        if result is not None:
+            self._codex_panel.show_result(result)
+        elif error:
+            self._codex_panel.show_error(error)
+        else:
+            self._codex_panel.clear_result()
 
     def _update_vision_panel(self, observation_id: int) -> None:
         result = self._vision_results.get(observation_id)
@@ -1174,7 +1353,9 @@ class IdentifyWindow(QMainWindow):
         dialog = MycomapVisionFamilyDialog(resolutions, self)
         dialog.exec()
 
-    def _copy_vision_results_to_id_comment(self, text: str) -> None:
+    def _copy_vision_results_to_id_comment(
+        self, text: str, *, source: str = "MycoMap Vision"
+    ) -> None:
         if self._closed or not self._session.items or not str(text).strip():
             return
         observation_id = self._current_observation().obs_id
@@ -1186,7 +1367,7 @@ class IdentifyWindow(QMainWindow):
             or not dialog.append_body_text(text)
         ):
             self.statusBar().showMessage(
-                "Vision results could not be added. Finish the current action, "
+                f"{source} results could not be added. Finish the current action, "
                 "authenticate if needed, and try again.",
                 8000,
             )
@@ -1194,7 +1375,7 @@ class IdentifyWindow(QMainWindow):
         dialog.raise_()
         dialog.activateWindow()
         self.statusBar().showMessage(
-            "MycoMap Vision results added to the identification comment.", 5000
+            f"{source} results added to the identification comment.", 5000
         )
 
     def _apply_vision_top_name(self, taxon_name: str, comment: str) -> None:
@@ -1210,7 +1391,7 @@ class IdentifyWindow(QMainWindow):
             or not dialog.apply_vision_suggestion(name, comment)
         ):
             self.statusBar().showMessage(
-                "The top Vision name could not be applied. Finish the current action, "
+                "The suggested name could not be applied. Finish the current action, "
                 "authenticate if needed, and try again.",
                 8000,
             )
@@ -1895,12 +2076,16 @@ class IdentifyWindow(QMainWindow):
         elif (
             key == Qt.Key.Key_C
             and not has_alt_or_meta
-            and not has_shift
             and not bool(modifiers & Qt.KeyboardModifier.ControlModifier)
         ):
-            if not self._can_open_comment():
-                return False
-            action = self._open_comment
+            if has_shift:
+                if not self._can_open_comment():
+                    return False
+                action = self._open_comment
+            else:
+                if event.isAutoRepeat():
+                    return True
+                action = self._request_codex_identification
         elif (
             key == Qt.Key.Key_R
             and not has_alt_or_meta
@@ -2494,7 +2679,7 @@ class IdentifyWindow(QMainWindow):
             self._comment_action.setToolTip("Authenticate to add a comment.")
             return
         self._comment_action.setEnabled(True)
-        self._comment_action.setToolTip(f"Add a comment as {snapshot.login} (C)")
+        self._comment_action.setToolTip(f"Add a comment as {snapshot.login} (Shift+C)")
 
     def _can_mark_reviewed(self) -> bool:
         """Return whether this window can safely capture a Reviewed operation."""
@@ -3750,7 +3935,8 @@ class IdentifyWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         self._closed = True
         self._generation += 1
-        self._vision_action.setEnabled(False)
+        self._codex_cancelled.cancel()
+        self._update_vision_action_availability()
         self._agree_operation = None
         self._agree_resolution_request_id = None
         self._reviewed_operation = None
