@@ -25,7 +25,7 @@ from observation_workbench.ui.clipboard_shortcuts import (
 )
 
 
-class _CopyableTextBrowser(QTextBrowser):
+class IdentifyResultBrowser(QTextBrowser):
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.matches(QKeySequence.StandardKey.Copy):
             self.copy()
@@ -51,7 +51,7 @@ class MycomapVisionPanel(QGroupBox):
         self.setMaximumHeight(340)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(7, 7, 7, 7)
-        self._browser = _CopyableTextBrowser(self)
+        self._browser = IdentifyResultBrowser(self)
         self._browser.setOpenExternalLinks(True)
         layout.addWidget(self._browser)
         button_row = QGridLayout()

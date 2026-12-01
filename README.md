@@ -187,13 +187,22 @@ The status bar shows network health, a **Details...** button for recent failures
 | `Alt`/`Cmd` + `←` / `→`    | Previous / next photo                                                        |
 | `I`                        | Add an identification                                                        |
 | `A`                        | Agree with the observation taxon                                             |
-| `C`                        | Add a comment                                                                |
+| `Shift` + `C`              | Add a comment                                                                |
 | `R`                        | Mark reviewed; advances when reviewed observations are hidden                |
 | `F`                        | Add or remove favorite                                                       |
 | `X`                        | Change your Captive/Cultivated Data Quality vote                             |
+| `V`                        | Ask MycoMap Vision and advance                                                |
+| `C`                        | Ask Codex to identify the organism and advance                               |
 | `Z`                        | Toggle fit / 1:1                                                             |
 | `Alt`/`Cmd` + `↑` / `↓`    | Adjust brightness                                                            |
 | `?`                        | Show this help                                                               |
+
+**Codex** uses the existing sign-in from the Codex CLI on your PATH. Press **C**
+or click **Codex** to send the selected photo, up to two other photos, and available
+observation context such as approximate public location, date, and notes.
+The result is queued just after the observation you're viewing when it arrives.
+Use **Apply** to look up the suggested taxon in Add ID, or copy the reasoning
+into an editable identification comment.
 
 ## Authenticated Identification
 

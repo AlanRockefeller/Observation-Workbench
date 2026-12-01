@@ -55,7 +55,7 @@ def identify_shortcut_sections() -> tuple[ShortcutSection, ...]:
             (
                 ("I", "Add an identification"),
                 ("A", "Agree with the observation taxon"),
-                ("C", "Add a comment"),
+                ("Shift + C", "Add a comment"),
                 (
                     "R",
                     "Mark reviewed; moves to the next observation when reviewed "
@@ -67,6 +67,13 @@ def identify_shortcut_sections() -> tuple[ShortcutSection, ...]:
                     "V",
                     "Ask MycoMap Vision and advance immediately; the result "
                     "appears when you come back",
+                ),
+                (
+                    "C",
+                    (
+                        "Ask signed-in Codex to identify the organism and advance "
+                        "immediately. See the result when you come back."
+                    ),
                 ),
             ),
         ),
@@ -103,7 +110,7 @@ def identify_shortcut_sections() -> tuple[ShortcutSection, ...]:
             ),
         ),
         (
-            "Vision results",
+            "MycoMap Vision and Codex results",
             (
                 (
                     f"{ctrl} + C",
