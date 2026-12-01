@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
 import subprocess
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -44,8 +47,7 @@ class CodexCancellation:
         with self._lock:
             self._cancelled.set()
             for process in self._processes:
-                if process.poll() is None:
-                    process.kill()
+                _kill_process_tree(process)
 
     @contextmanager
     def start(
@@ -62,6 +64,9 @@ class CodexCancellation:
                 stderr=subprocess.DEVNULL,
                 encoding="utf-8",
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                # Own a process group so the CLI's launcher and the native
+                # Codex child it spawns can be stopped together.
+                start_new_session=sys.platform != "win32",
             )
             self._processes.add(process)
         try:
@@ -70,6 +75,27 @@ class CodexCancellation:
         finally:
             with self._lock:
                 self._processes.discard(process)
+
+
+def _kill_process_tree(process: subprocess.Popen[str]) -> None:
+    """Stop the Codex launcher and any child processes it started."""
+    if process.poll() is not None:
+        return
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            check=False,
+        )
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    if process.poll() is None:
+        process.kill()
 
 
 @dataclass(frozen=True)
@@ -110,7 +136,9 @@ _RESPONSE_SCHEMA = {
 def _taxon_hint(taxon: StudyTaxon | None) -> str:
     if taxon is None or not taxon.name or taxon.name.casefold() == "unknown":
         return ""
-    return f"{taxon.name} ({taxon.rank})" if taxon.rank else taxon.name
+    # full_name keeps the genus on infrageneric ranks ("Hygrophorus sect. X").
+    name = taxon.full_name or taxon.name
+    return f"{name} ({taxon.rank})" if taxon.rank else name
 
 
 def _build_prompt(observation: StudyObservation, photo_count: int) -> str:
@@ -296,8 +324,7 @@ def _run_codex(
         except subprocess.TimeoutExpired:
             raise CodexIdentificationError("Codex timed out.") from None
         finally:
-            if process.poll() is None:
-                process.kill()
+            _kill_process_tree(process)
         if cancelled.is_set():
             raise CodexIdentificationError("Codex identification was cancelled.")
         if process.returncode:
