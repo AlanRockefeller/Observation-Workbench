@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import logging
+import re
 import time
 from dataclasses import dataclass
 from typing import Callable
@@ -37,6 +38,7 @@ from PySide6.QtWidgets import (
 from observation_workbench.api.client import INatClient
 from observation_workbench.api.observation_url import (
     ObservationURLParseError,
+    ObservationURLQuery,
     parse_observations_url,
 )
 from observation_workbench.services.identify_presets import (
@@ -66,6 +68,30 @@ from observation_workbench.ui.identify_read_error import show_safe_read_failure
 _ROW_TOKEN_ROLE = Qt.ItemDataRole.UserRole
 _RESOLUTION_TOKEN_ROLE = Qt.ItemDataRole.UserRole + 1
 log = logging.getLogger(__name__)
+
+
+def _parse_queue_input(text: str) -> ObservationURLQuery | None:
+    """Accept an ID, a pasted list of IDs/detail links, or a search URL."""
+    tokens = re.split(r"[\s,]+", text.strip())
+    if len(tokens) > 1 or re.fullmatch(r"[0-9]+", tokens[0]):
+        ids = []
+        for token in filter(None, tokens):
+            if re.fullmatch(r"[0-9]+", token):
+                if not token.strip("0"):
+                    break
+                ids.append(int(token))
+                continue
+            try:
+                detail = parse_observations_url(token)
+            except ObservationURLParseError:
+                break
+            if detail is None or detail.source_kind != "single":
+                break
+            ids.append(int(detail.params[0][1]))
+        else:
+            if ids:
+                return parse_observations_url(id_list_url(tuple(dict.fromkeys(ids))))
+    return parse_observations_url(text)
 
 # Shared across dialog openings: taxon/place names (persisted in settings) and
 # recent result counts (memory only; shown instantly, then refreshed).
@@ -160,10 +186,13 @@ class IdentifySetupDialog(QDialog):
         metadata_client: INatClient | None = None,
         login: str = "",
         user_id: int = 0,
+        *,
+        append_to_queue: bool = False,
     ) -> None:
         super().__init__(parent)
         self._settings = settings
         self._client = client
+        self._append_to_queue = append_to_queue
         self._login = login.strip()
         self._user_id = int(user_id or 0)
         self._preset_generation = 0
@@ -207,11 +236,15 @@ class IdentifySetupDialog(QDialog):
         self._name_errors: dict[tuple[str, int], Exception] = {}
         self._name_inflight: dict[tuple[str, int], set[_ResolutionSubscriber]] = {}
 
-        self.setWindowTitle("Identify observations")
+        self.setWindowTitle(
+            "Add observations" if append_to_queue else "Identify observations"
+        )
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self._build()
         self.resize(900, 760)
-        if self._url_edit.text().strip():
+        if append_to_queue:
+            self._url_edit.setFocus()
+        elif self._url_edit.text().strip():
             self.parse_url()
 
     def _build(self) -> None:
@@ -232,7 +265,12 @@ class IdentifySetupDialog(QDialog):
         scroll.setWidget(body)
         outer.addWidget(scroll, 1)
 
-        heading = QLabel("What would you like to identify?", body)
+        heading = QLabel(
+            "Add to the Identify queue"
+            if self._append_to_queue
+            else "What would you like to identify?",
+            body,
+        )
         heading_font = heading.font()
         heading_font.setPointSizeF(heading_font.pointSizeF() * 1.5)
         heading_font.setBold(True)
@@ -319,7 +357,10 @@ class IdentifySetupDialog(QDialog):
 
         # Link (kept visible, but secondary) ------------------------------
         link_label = QLabel(
-            "Or paste an iNaturalist observations or Identify link:", body
+            "Enter observation numbers, individual observation links, or a search link:"
+            if self._append_to_queue
+            else "Or paste an iNaturalist observations or Identify link:",
+            body,
         )
         small = link_label.font()
         small.setPointSizeF(small.pointSizeF() * 0.9)
@@ -327,14 +368,20 @@ class IdentifySetupDialog(QDialog):
         link_label.setEnabled(False)  # dimmed, de-emphasised
         body_layout.addWidget(link_label)
         url_row = QHBoxLayout()
-        self._url_edit = QLineEdit(self._settings.identify_last_url, body)
+        self._url_edit = QLineEdit(
+            "" if self._append_to_queue else self._settings.identify_last_url, body
+        )
         self._url_edit.setFont(small)
         self._url_edit.setPlaceholderText(
-            "https://www.inaturalist.org/observations/identify?…"
+            "123456, 789012 or an iNaturalist link"
+            if self._append_to_queue
+            else "https://www.inaturalist.org/observations/identify?…"
         )
         self._url_edit.textEdited.connect(self._on_url_edited)
         self._url_edit.returnPressed.connect(self.parse_url)
-        self._parse_button = QPushButton("Load link", body)
+        self._parse_button = QPushButton(
+            "Load" if self._append_to_queue else "Load link", body
+        )
         self._parse_button.setFont(small)
         self._parse_button.clicked.connect(self.parse_url)
         url_row.addWidget(self._url_edit, 1)
@@ -395,8 +442,15 @@ class IdentifySetupDialog(QDialog):
         self._radius_spin.setToolTip(
             "How many observations ahead (and behind) to load photos for in advance."
         )
-        form.addRow("Session limit", self._limit_spin)
-        form.addRow("Load photos ahead", self._radius_spin)
+        if self._append_to_queue:
+            self._limit_spin.setToolTip(
+                "The most observations to load from this selection."
+            )
+            form.addRow("Maximum to load", self._limit_spin)
+            self._radius_spin.hide()
+        else:
+            form.addRow("Session limit", self._limit_spin)
+            form.addRow("Load photos ahead", self._radius_spin)
         details_layout.addLayout(form)
         self._details.setVisible(False)
         body_layout.addWidget(self._details)
@@ -407,7 +461,12 @@ class IdentifySetupDialog(QDialog):
         selection.setFrameShape(QFrame.Shape.StyledPanel)
         selection_layout = QVBoxLayout(selection)
         selection_layout.setContentsMargins(10, 8, 10, 8)
-        self._summary = QLabel("Choose a search above, or paste a link.", selection)
+        self._summary = QLabel(
+            "Choose a search or load observation numbers or links."
+            if self._append_to_queue
+            else "Choose a search above, or paste a link.",
+            selection,
+        )
         self._summary.setWordWrap(True)
         self._summary.setTextFormat(Qt.TextFormat.RichText)
         selection_layout.addWidget(self._summary)
@@ -425,7 +484,8 @@ class IdentifySetupDialog(QDialog):
 
         button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel, self)
         self._execute_button = button_box.addButton(
-            "Start identifying", QDialogButtonBox.ButtonRole.AcceptRole
+            "Add to queue" if self._append_to_queue else "Start identifying",
+            QDialogButtonBox.ButtonRole.AcceptRole,
         )
         self._execute_button.setDefault(True)
         self._execute_button.clicked.connect(self.execute)
@@ -726,13 +786,24 @@ class IdentifySetupDialog(QDialog):
         if not self._is_open() or self._execution_active:
             return
         try:
-            query = parse_observations_url(self._url_edit.text())
+            parse = (
+                _parse_queue_input if self._append_to_queue else parse_observations_url
+            )
+            query = parse(self._url_edit.text())
             if query is None:
-                raise ObservationURLParseError("Enter an iNaturalist observations URL.")
+                raise ObservationURLParseError(
+                    "Enter observation numbers or an iNaturalist observations URL."
+                    if self._append_to_queue
+                    else "Enter an iNaturalist observations URL."
+                )
         except Exception as exc:
             if self._url_edit.text().strip() != self._parsed_url_text:
                 self._mark_url_stale()
-            QMessageBox.warning(self, "Invalid URL", str(exc))
+            QMessageBox.warning(
+                self,
+                "Invalid input" if self._append_to_queue else "Invalid URL",
+                str(exc),
+            )
             return
 
         self._supersede_pending_preset()
@@ -788,23 +859,28 @@ class IdentifySetupDialog(QDialog):
             source_kind=self._source_kind,
             display_url=self._display_url,
         )
-        self._settings.identify_last_url = self._url_edit.text()
+        if not self._append_to_queue:
+            self._settings.identify_last_url = self._url_edit.text()
         if self._active_preset is not None:
             kind, title = self._active_preset
             self._settings.remember_identify_search(kind, "", title)
         else:
             # An edited table no longer matches the link it came from; save a
             # link built from the parameters that run, so replay matches.
+            original_url = (
+                self._display_url if self._append_to_queue else self._url_edit.text()
+            )
             replay_url = (
-                self._url_edit.text()
+                original_url
                 if params == self._parsed_params
                 else query_params_url(params)
             )
             self._settings.remember_identify_search(
                 "url", replay_url, self._current_description()
             )
-        self._settings.identify_session_limit = plan.session_limit
-        self._settings.identify_prefetch_radius = plan.prefetch_radius
+        if not self._append_to_queue:
+            self._settings.identify_session_limit = plan.session_limit
+            self._settings.identify_prefetch_radius = plan.prefetch_radius
         self._settings.sync()
         self._start_session_build(plan, self._parse_generation)
 
@@ -1039,7 +1115,11 @@ class IdentifySetupDialog(QDialog):
         execution_generation = self._execution_generation
         self._execution_active = True
         self._set_query_controls_enabled(False)
-        self._count_label.setText("Building fixed session queue…")
+        self._count_label.setText(
+            "Loading observations…"
+            if self._append_to_queue
+            else "Building fixed session queue…"
+        )
         self._update_execute_enabled()
 
         def is_current() -> bool:

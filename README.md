@@ -142,7 +142,7 @@ and **Remove selected** to drop one. Taxon and place names are remembered betwee
 and the several taxa of one parameter are looked up in a single request, so the table
 usually fills in instantly.
 
-- **Session limit** caps how many observations the session will hold.
+- **Session limit** caps how many observations the initial search loads.
 - **Load photos ahead** (prefetch radius) is how many neighbouring observations to preload
   images for.
 - Queries using `reviewed` (or any other viewer-scoped filter) require authentication,
@@ -152,6 +152,9 @@ usually fills in instantly.
 **Start identifying** builds a fixed-order session; the order never changes underneath you
 while you work through it. A list of specific observations (`id=...`) keeps the list's own
 order. **Show reviewed** toggles whether already-reviewed observations stay visible.
+Click **Add observations…** beside it to append observation numbers, individual
+links, or the results of a search to the open queue. Existing entries stay in
+order and duplicate observations are skipped.
 
 The right-hand pane has an **Info** tab with the observation's identifications, comments,
 and fields. The **Suggestions**, **Annotations**, and **Data Quality** tabs are placeholders
@@ -201,8 +204,25 @@ The status bar shows network health, a **Details...** button for recent failures
 or click **Codex** to send the selected photo, up to two other photos, and available
 observation context such as approximate public location, date, and notes.
 The result is queued just after the observation you're viewing when it arrives.
-Use **Apply** to look up the suggested taxon in Add ID, or copy the reasoning
-into an editable identification comment.
+Use **Apply** to look up the suggested taxon in Add ID. The default comment is a
+short note from Codex on how the taxon differs from its local look-alikes, which you
+can edit before submitting. You can also copy the full reasoning into an editable
+identification comment.
+
+Open **Pop out / chat…** to ask follow-up questions or add details in a floating
+window tied to that observation. Codex uses the original photos and conversation
+to refine the suggestion. **Sent prompts** shows the exact text sent for each
+completed turn. New identifications explicitly use the newest image-capable Sol
+model listed in the local Codex catalog, with medium effort when supported.
+The chat controls let you change the model and effort for each follow-up.
+
+**Refine ID** in the pop-out checks Codex's suggestion and its look-alikes against
+iNaturalist: it counts verifiable observations of each within 100 km of the
+observation's public coordinates and lists the most-recorded species of the suggested
+genus there. It also crops the full-resolution photos to any close-ups Codex asked
+for (such as a stem base or gill edge). Codex then revises the identification and
+the default comment using those records and crops. Later chat turns keep the crops
+attached.
 
 ## Authenticated Identification
 
