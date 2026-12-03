@@ -174,6 +174,9 @@ class TaxonAutocompleteField(QWidget):
         self._remote_taxon_ids: set[int] = set()
         # Local suggestions on screen while the network search is pending.
         self._local_items: tuple[TaxonAutocompleteItem, ...] = ()
+        # Edit generation whose suggestions the user closed with Escape; late
+        # network results update the list but must not reopen it.
+        self._dismissed_generation = -1
         self._include_common_names = include_common_names
         self._pool = QThreadPool.globalInstance()
         self._generation = 0
@@ -287,10 +290,20 @@ class TaxonAutocompleteField(QWidget):
                     self._suggestion_activated(current)
                     return True
             if event.key() == Qt.Key.Key_Escape:
-                self._hide_suggestions()
+                self._dismiss_suggestions()
                 return True
+        elif (
+            watched is self.line_edit
+            and event.key() == Qt.Key.Key_Down
+            and self._items
+            and self._dismissed_generation == self._generation
+        ):
+            # Down reopens suggestions the user dismissed.
+            self._dismissed_generation = -1
+            self._show_suggestions()
+            return True
         if watched is self._suggestions and event.key() == Qt.Key.Key_Escape:
-            self._hide_suggestions()
+            self._dismiss_suggestions()
             self.line_edit.setFocus()
             return True
         return super().eventFilter(watched, event)
@@ -450,7 +463,12 @@ class TaxonAutocompleteField(QWidget):
         if len(exact_matches) == 1:
             self._select_item(exact_matches[0])
             return
-        if self.isVisible():
+        if self._dismissed_generation == self._generation:
+            log.debug(
+                "Keeping dismissed taxon suggestions closed for generation %s",
+                result.generation,
+            )
+        elif self.isVisible():
             self._show_suggestions()
             log.debug(
                 "Showing %s inline taxon autocomplete suggestion(s) for generation %s",
@@ -491,6 +509,10 @@ class TaxonAutocompleteField(QWidget):
         )
         self._suggestions_label.show()
         self._suggestions.show()
+
+    def _dismiss_suggestions(self) -> None:
+        self._dismissed_generation = self._generation
+        self._hide_suggestions()
 
     def _hide_suggestions(self) -> None:
         self._suggestions_label.hide()

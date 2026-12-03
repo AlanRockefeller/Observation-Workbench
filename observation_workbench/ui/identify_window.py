@@ -1312,9 +1312,9 @@ class IdentifyWindow(QMainWindow):
 
     def _request_codex_refine(self, options: CodexRunOptions) -> None:
         dialog = self._codex_dialog
-        observation = (
-            self._codex_observations.get(dialog.observation_id) if dialog else None
-        )
+        if dialog is None:
+            return
+        observation = self._latest_observation(dialog.observation_id)
         if observation is None:
             return
         self._start_codex_conversation_turn(
@@ -1330,6 +1330,20 @@ class IdentifyWindow(QMainWindow):
             ),
             partial(self._codex_followup_finished, clear_question=False),
         )
+
+    def _latest_observation(self, observation_id: int) -> StudyObservation | None:
+        """The freshest copy of an observation, wherever it is in the queue.
+
+        A refresh replaces queue items, e.g. adding public coordinates after
+        Codex first ran, so prefer the queued copy over the one stored then.
+        """
+        pending = self._vision_pending_items.get(observation_id)
+        if pending is not None:
+            return pending.observation
+        for item in self._session.items:
+            if item.observation_id == observation_id:
+                return item.observation
+        return self._codex_observations.get(observation_id)
 
     def _start_codex_conversation_turn(
         self,

@@ -104,6 +104,7 @@ class CodexIdentificationDialog(QDialog):
         self.setWindowTitle(f"Codex identification · Observation #{observation_id}")
         self.resize(690, 620)
         self._busy = False
+        self._current = True
         self._conversation = conversation
         self._models = {model.slug: model for model in codex_models()}
         options = conversation.turns[-1].options
@@ -121,10 +122,13 @@ class CodexIdentificationDialog(QDialog):
 
         settings = QHBoxLayout()
         self._model = QComboBox(chat)
-        self._model.addItems(self._models)
-        if options.model not in self._models:
-            self._model.addItem(options.model)
-        self._model.setCurrentText(options.model)
+        # Item data is the value sent to the CLI; "" leaves the choice to it.
+        for slug in self._models:
+            self._model.addItem(slug, slug)
+        if options.model and options.model not in self._models:
+            self._model.addItem(options.model, options.model)
+        self._model.addItem("Codex default", "")
+        self._model.setCurrentIndex(self._model.findData(options.model))
         self._effort = QComboBox(chat)
         model_label = QLabel("&Model", chat)
         model_label.setBuddy(self._model)
@@ -136,8 +140,8 @@ class CodexIdentificationDialog(QDialog):
         settings.addWidget(self._effort)
         chat_layout.addLayout(settings)
         self._set_efforts(options.effort)
-        self._model.currentTextChanged.connect(
-            lambda: self._set_efforts(self._effort.currentText())
+        self._model.currentIndexChanged.connect(
+            lambda: self._set_efforts(self._effort.currentData() or "")
         )
 
         self._question = QPlainTextEdit(chat)
@@ -200,22 +204,28 @@ class CodexIdentificationDialog(QDialog):
         self._question.setFocus()
 
     def _set_efforts(self, preferred: str) -> None:
-        model = self._models.get(self._model.currentText())
+        model = self._models.get(self._model.currentData() or "")
         self._effort.clear()
         if model:
-            self._effort.addItems(model.efforts)
+            for effort in model.efforts:
+                self._effort.addItem(effort, effort)
             if preferred not in model.efforts:
                 preferred = model.default_effort
         else:
-            self._effort.addItem(preferred)
-        self._effort.setCurrentText(preferred)
+            self._effort.addItem(preferred or "Default", preferred)
+        self._effort.setCurrentIndex(max(0, self._effort.findData(preferred)))
+
+    def _options(self) -> CodexRunOptions:
+        return CodexRunOptions(
+            self._model.currentData() or "", self._effort.currentData() or ""
+        )
 
     def set_conversation(self, conversation: CodexIdentificationConversation) -> None:
         self._conversation = conversation
         start = self._prompt_turn.count()
         for index in range(start, len(conversation.turns)):
             turn = conversation.turns[index]
-            settings = f"{turn.options.model} · {turn.options.effort}"
+            settings = turn.options.label()
             label = f"Follow-up {index}" if index else "Initial identification"
             self._prompt_turn.addItem(f"{label} · {settings}")
             if index:
@@ -233,11 +243,15 @@ class CodexIdentificationDialog(QDialog):
         self._apply.setVisible(bool(name))
 
     def set_current_observation(self, current: bool) -> None:
+        self._current = current
+        self._update_result_actions()
+
+    def _update_result_actions(self) -> None:
         for button in (self._apply, self._copy):
-            button.setEnabled(current and not self._busy)
+            button.setEnabled(self._current and not self._busy)
             button.setToolTip(
                 ""
-                if current
+                if self._current
                 else f"Return to observation #{self.observation_id} to use this result."
             )
 
@@ -248,6 +262,7 @@ class CodexIdentificationDialog(QDialog):
         self._effort.setEnabled(not busy)
         self._status.setText("Waiting for Codex…" if busy else error)
         self._update_send()
+        self._update_result_actions()
 
     def _show_prompt(self, index: int) -> None:
         if index >= 0:
@@ -264,13 +279,13 @@ class CodexIdentificationDialog(QDialog):
         if question and not self._busy:
             self.followup_requested.emit(
                 question,
-                CodexRunOptions(self._model.currentText(), self._effort.currentText()),
+                self._options(),
             )
 
     def _request_refine(self) -> None:
         if not self._busy:
             self.refine_requested.emit(
-                CodexRunOptions(self._model.currentText(), self._effort.currentText())
+                self._options()
             )
 
     def finish_followup(

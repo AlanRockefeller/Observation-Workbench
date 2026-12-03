@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import signal
@@ -26,6 +27,9 @@ from observation_workbench.services.image_cache import ImageCache
 
 _MAX_PHOTOS = 3
 _IMAGE_EDGE = 1600
+# Close-ups may be larger: their point is detail. 2048 px is about what
+# vision models accept before downscaling anyway.
+_CROP_EDGE = 2048
 _CODEX_TIMEOUT_SECONDS = 180
 _MAX_LOOKALIKES = 5
 _MAX_CROPS = 3
@@ -153,17 +157,14 @@ class CodexModel:
     default_effort: str = "medium"
 
 
-_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
-_FALLBACK_MODELS = tuple(
-    CodexModel(slug, _EFFORTS)
-    for slug in ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra")
-)
-
-
 @dataclass(frozen=True)
 class CodexRunOptions:
+    # Empty values leave the choice to the Codex CLI's own defaults.
     model: str
     effort: str
+
+    def label(self) -> str:
+        return f"{self.model or 'Codex default'} · {self.effort or 'default effort'}"
 
 
 def codex_models() -> tuple[CodexModel, ...]:
@@ -172,10 +173,10 @@ def codex_models() -> tuple[CodexModel, ...]:
     try:
         catalog = json.loads((home / "models_cache.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return _FALLBACK_MODELS
+        return ()
     entries = catalog.get("models") if isinstance(catalog, dict) else None
     if not isinstance(entries, list):
-        return _FALLBACK_MODELS
+        return ()
 
     models = {}
     for entry in entries:
@@ -204,10 +205,14 @@ def codex_models() -> tuple[CodexModel, ...]:
             models[slug] = CodexModel(
                 slug, efforts, default if default in efforts else efforts[0]
             )
-    return tuple(models.values()) or _FALLBACK_MODELS
+    return tuple(models.values())
 
 
 def default_codex_options(models: tuple[CodexModel, ...]) -> CodexRunOptions:
+    if not models:
+        # Without the CLI's catalog no model is known to be available to the
+        # signed-in account, so send none and let the CLI pick its default.
+        return CodexRunOptions("", "")
     sol_models = []
     for model in models:
         version = re.fullmatch(r"gpt-(\d+(?:\.\d+)*)-sol", model.slug)
@@ -405,11 +410,11 @@ def _download_photo(
     return QImage()
 
 
-def _write_attachment(image: QImage, path: Path) -> bool:
-    if max(image.width(), image.height()) > _IMAGE_EDGE:
+def _write_attachment(image: QImage, path: Path, edge: int = _IMAGE_EDGE) -> bool:
+    if max(image.width(), image.height()) > edge:
         image = image.scaled(
-            _IMAGE_EDGE,
-            _IMAGE_EDGE,
+            edge,
+            edge,
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         )
@@ -438,7 +443,8 @@ def crop_rectangle(
     image_width: int, image_height: int, request: CodexZoomRequest
 ) -> tuple[int, int, int, int] | None:
     """Pixel box for a zoom request: padded, at least a useful size, in bounds."""
-    if image_width <= 0 or image_height <= 0:
+    coordinates = (request.left, request.top, request.width, request.height)
+    if image_width <= 0 or image_height <= 0 or not all(map(math.isfinite, coordinates)):
         return None
     left = min(max(request.left, 0.0), 1.0)
     top = min(max(request.top, 0.0), 1.0)
@@ -475,7 +481,9 @@ def _save_crop(
     if image.isNull():
         return False
     box = crop_rectangle(image.width(), image.height(), request)
-    return box is not None and _write_attachment(image.copy(*box), path)
+    return box is not None and _write_attachment(
+        image.copy(*box), path, _CROP_EDGE
+    )
 
 
 def _usable_crops(
@@ -578,14 +586,23 @@ def _continue_conversation(
     *,
     refine_instructions: str = "",
 ) -> CodexIdentificationConversation:
+    def suggestion(identification: CodexIdentification) -> str:
+        if not identification.name:
+            return "Identification uncertain"
+        return f"{identification.name} ({identification.rank})".replace(" ()", "")
+
+    first = conversation.turns[0].identification
     history = [
-        message
-        for turn in conversation.turns[1:]
-        for message in (
-            {"role": "user", "text": turn.question},
-            {"role": "assistant", "text": turn.reply},
-        )
+        {"role": "assistant", "text": f"Initial identification: {suggestion(first)}"}
     ]
+    for previous, turn in zip(conversation.turns, conversation.turns[1:]):
+        history.append({"role": "user", "text": turn.question})
+        reply = turn.reply
+        if turn.identification != previous.identification:
+            reply += (
+                f"\n[Identification updated to {suggestion(turn.identification)}]"
+            )
+        history.append({"role": "assistant", "text": reply})
     history.append({"role": "user", "text": question})
     if refine_instructions:
         task = refine_instructions
@@ -802,7 +819,9 @@ def refine_id_with_codex(
     new_crops = _usable_crops(
         identification.zoom_requests[:_MAX_CROPS], len(conversation.photos)
     )
-    crops = tuple(dict.fromkeys((*conversation.crops, *new_crops)))
+    kept = tuple(crop for crop in conversation.crops if crop not in new_crops)
+    crops = tuple(dict.fromkeys((*kept, *new_crops)))
+    dropped = crops[:-_MAX_CONVERSATION_CROPS]
     crops = crops[-_MAX_CONVERSATION_CROPS:]
     refined = CodexIdentificationConversation(
         conversation.photos, conversation.turns, crops
@@ -817,22 +836,43 @@ def refine_id_with_codex(
                 for crop in new_crops
             )
         )
-    instructions = dedent(f"""\
-        This turn is a Refine ID request. The app queried iNaturalist for verifiable
-        observations within {records.radius_km} km of the observation's public
-        coordinates, for the current identification and its look-alikes, and listed
-        the most-recorded species of the suggested genus there. The counts are in the
-        last user message. You may use these app-supplied counts as regional evidence
-        even though the original guidelines exclude range records. Counts include
-        misidentifications and observer bias, and zero records does not prove absence,
-        so weigh them with the visual evidence rather than letting them override it.
-        Consider local species from the list that you did not name before. Examine any
-        attached close-up crops for the features you requested.
-
+    if dropped:
+        question.append(
+            f"Older close-ups no longer attached (limit {_MAX_CONVERSATION_CROPS}): "
+            + "; ".join(
+                f"photo {crop.photo} ({crop.feature or 'requested region'})"
+                for crop in dropped
+            )
+        )
+    if records.note:
+        evidence = dedent("""\
+            This turn is a Refine ID request. Local iNaturalist records could not be
+            checked, as the last user message explains, so do not use local-record
+            evidence. Refine from the photos and any attached close-up crops, examining
+            the crops for the features you requested.""")
+    else:
+        evidence = dedent(f"""\
+            This turn is a Refine ID request. The app queried iNaturalist for verifiable
+            observations within {records.radius_km} km of the observation's public
+            coordinates, for the current identification and its look-alikes, and listed
+            the most-recorded species of the suggested genus there. The counts are in the
+            last user message. You may use these app-supplied counts as regional evidence
+            even though the original guidelines exclude range records. Counts include
+            misidentifications and observer bias, and zero records does not prove
+            absence, so weigh them with the visual evidence rather than letting them
+            override it. Consider local species from the list that you did not name
+            before. Examine any attached close-up crops for the features you requested.""")
+    lookalikes, sources = (
+        ("its most likely look-alikes", "the close-ups")
+        if records.note
+        else ("the look-alikes that actually occur in this area",
+              "the local records and close-ups")
+    )
+    instructions = evidence + "\n\n" + dedent(f"""\
         Return the full updated identification, not null. Rewrite id_comment so it
-        contrasts the taxon with the look-alikes that actually occur in this area,
-        and update lookalike_names and zoom_requests. In reply, summarize briefly what
-        the local records and close-ups changed or confirmed.""")
+        contrasts the taxon with {lookalikes}, and update lookalike_names and
+        zoom_requests. In reply, summarize briefly what {sources} changed or
+        confirmed.""")
     return _continue_conversation(
         executable,
         refined,
@@ -861,7 +901,10 @@ def _parse_zoom_requests(value: object) -> tuple[CodexZoomRequest, ...]:
                 float(item["height"]),
                 str(item.get("feature") or "").strip()[:200],
             )
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        coordinates = (request.left, request.top, request.width, request.height)
+        if not all(map(math.isfinite, coordinates)):
             continue
         if crop_rectangle(1000, 1000, request) is not None:
             requests.append(request)
@@ -937,14 +980,15 @@ def _ask_codex(
         "--skip-git-repo-check",
         "--sandbox",
         "read-only",
-        f"--model={options.model}",
-        "-c",
-        f"model_reasoning_effort={json.dumps(options.effort)}",
         "--output-schema",
         str(schema),
         "--output-last-message",
         str(response),
     ]
+    if options.model:
+        command.append(f"--model={options.model}")
+    if options.effort:
+        command.extend(("-c", f"model_reasoning_effort={json.dumps(options.effort)}"))
     for attachment in attachments:
         command.extend(("--image", str(attachment)))
     command.extend(("--", "-"))

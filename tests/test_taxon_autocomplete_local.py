@@ -5,6 +5,8 @@ import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from observation_workbench.services.local_taxonomy import LocalTaxonMatch
@@ -104,6 +106,25 @@ class TaxonAutocompleteLocalFallbackTests(unittest.TestCase):
         field._start_search()
         self.assertEqual([i.taxon_id for i in field._items], [1691039])
         self.assertNotIn("Taxon search is temporarily unavailable. Try again.", statuses)
+
+    def test_escape_keeps_suggestions_closed_when_network_results_arrive(self):
+        field, _client, _local = self._field(
+            [PANDORA], [HETEROPTERA, {"id": 1691039, "name": "Pandora heteropterae"}]
+        )
+        field.show()
+        self.addCleanup(field.hide)
+        self._type(field, "Heteropt")
+        self.assertTrue(field._suggestions.isVisible())
+        QTest.keyClick(field.line_edit, Qt.Key.Key_Escape)
+        self.assertFalse(field._suggestions.isVisible())
+
+        field._timer.stop()
+        field._start_search()
+        self.assertEqual([i.taxon_id for i in field._items], [1691039, 61267])
+        self.assertFalse(field._suggestions.isVisible())
+
+        QTest.keyClick(field.line_edit, Qt.Key.Key_Down)
+        self.assertTrue(field._suggestions.isVisible())
 
 
 if __name__ == "__main__":

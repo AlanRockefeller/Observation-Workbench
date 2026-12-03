@@ -72,7 +72,12 @@ log = logging.getLogger(__name__)
 
 def _parse_queue_input(text: str) -> ObservationURLQuery | None:
     """Accept an ID, a pasted list of IDs/detail links, or a search URL."""
-    tokens = re.split(r"[\s,]+", text.strip())
+    # Commas separate pasted IDs, but belong to a URL's query string.
+    tokens = [
+        piece
+        for part in text.split()
+        for piece in ([part.rstrip(",")] if "/" in part else part.split(","))
+    ] or [""]
     if len(tokens) > 1 or re.fullmatch(r"[0-9]+", tokens[0]):
         ids = []
         for token in filter(None, tokens):

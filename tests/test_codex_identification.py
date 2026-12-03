@@ -36,9 +36,10 @@ class CodexIdentificationTests(unittest.TestCase):
             tempfile.TemporaryDirectory() as home,
             patch.dict(os.environ, {"CODEX_HOME": home}),
         ):
+            # Without the CLI catalog, leave the model and effort to the CLI.
             self.assertEqual(
                 codex.default_codex_options(codex.codex_models()),
-                codex.CodexRunOptions("gpt-6.2-sol", "medium"),
+                codex.CodexRunOptions("", ""),
             )
             (Path(home) / "models_cache.json").write_text(
                 json.dumps(
@@ -136,6 +137,7 @@ class CodexIdentificationTests(unittest.TestCase):
         self.assertEqual(third.identification.evidence, revised["evidence"])
         self.assertIn("How can I distinguish it?", third.turns[-1].prompt)
         self.assertIn(second.turns[-1].reply, third.turns[-1].prompt)
+        self.assertIn("Initial identification: Agaricus (genus)", third.turns[-1].prompt)
         for turn, (command, prompt, images) in zip(third.turns, runs, strict=True):
             self.assertEqual(turn.prompt, prompt)
             self.assertIn(f"--model={turn.options.model}", command)
@@ -161,6 +163,8 @@ class CodexIdentificationTests(unittest.TestCase):
                      "height": 0.1, "feature": "off image"},
                     {"photo": "x", "left": 0, "top": 0, "width": 1,
                      "height": 1, "feature": "bad index"},
+                    {"photo": 1, "left": 1e999, "top": 0, "width": -1e999,
+                     "height": 1, "feature": "not finite"},
                 ],
             }
         )
@@ -341,6 +345,72 @@ class CodexIdentificationTests(unittest.TestCase):
         # Later follow-ups keep sending the close-up crops.
         self.assertEqual(runs[1][1], images)
         self.assertEqual(later.crops, refined.crops)
+
+    def test_refine_without_coordinates_or_model_and_with_full_crop_list(self):
+        photos = (StudyPhoto(1, "https://example.test/1"),)
+        zoom = codex.CodexZoomRequest
+        old_crops = tuple(
+            zoom(1, index / 10, 0.1, 0.1, 0.1, f"old {index}") for index in range(6)
+        )
+        repeated, new = old_crops[0], zoom(1, 0.8, 0.8, 0.1, 0.1, "new")
+        identification = codex.CodexIdentification(
+            "Amanita", "genus", "", (), "", zoom_requests=(repeated, new)
+        )
+        options = codex.CodexRunOptions("", "")
+        conversation = codex.CodexIdentificationConversation(
+            photos,
+            (codex.CodexIdentificationTurn("Initial\n", options, identification),),
+            old_crops,
+        )
+        runs = []
+
+        def run_codex(command, folder, prompt, _):
+            runs.append((command, prompt))
+            (folder / "response.json").write_text(
+                json.dumps(
+                    {
+                        "reply": "Done.",
+                        "identification": {
+                            "name": "Amanita",
+                            "rank": "genus",
+                            "evidence": "",
+                            "alternatives": [],
+                            "missing_evidence": "",
+                            "id_comment": "",
+                            "lookalike_names": [],
+                            "zoom_requests": [],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+        with (
+            patch.object(codex, "_save_photo", return_value=True),
+            patch.object(codex, "_save_crop", return_value=True),
+            patch.object(codex, "_run_codex", side_effect=run_codex),
+        ):
+            refined = codex.refine_id_with_codex(
+                "codex",
+                StudyObservation(42, "observer", photos=list(photos)),
+                conversation,
+                Mock(),
+                Mock(),
+                codex.CodexCancellation(),
+                options,
+            )
+
+        command, prompt = runs[0]
+        self.assertFalse(any(arg.startswith("--model") for arg in command))
+        self.assertNotIn("-c", command)
+        self.assertIn("could not be\nchecked", prompt)
+        self.assertNotIn("The counts are in the", prompt)
+        self.assertNotIn("actually occur in this area", prompt)
+        # The re-requested crop moves to the end instead of being evicted, and
+        # the evicted ones are named.
+        self.assertEqual(refined.crops, (*old_crops[2:], repeated, new))
+        self.assertIn("old 1", refined.turns[-1].question)
+        self.assertIn("no longer attached", refined.turns[-1].question)
 
 
 class CodexDialogTests(unittest.TestCase):

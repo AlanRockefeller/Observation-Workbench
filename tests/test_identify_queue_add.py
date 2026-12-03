@@ -38,6 +38,13 @@ class IdentifyAppendQueueTests(unittest.TestCase):
             [("id", "56,34")],
         )
         self.assertIsNone(_parse_queue_input("12, unknown"))
+        # A comma inside a URL's query is not another pasted observation.
+        self.assertNotIn(
+            ("id", "12,34"),
+            _parse_queue_input(
+                "https://www.inaturalist.org/observations/12?taxon_id=56,34"
+            ).params,
+        )
 
     def test_add_button_appends_and_skips_duplicate_and_pending_observations(self):
         def item(observation_id):
