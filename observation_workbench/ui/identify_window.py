@@ -12,6 +12,7 @@ from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import partial
 
 from PySide6.QtCore import (
     QEvent,
@@ -51,12 +52,17 @@ from PySide6.QtWidgets import (
 from observation_workbench.api.client import INatClient
 from observation_workbench.api.mycomap_vision import MycomapVisionClient
 from observation_workbench.api.parsers import parse_observation
-from observation_workbench.models import StudyObservation, StudyPhoto, StudyTaxon
+from observation_workbench.models import StudyObservation, StudyTaxon
 from observation_workbench.services.codex_identification import (
     CodexCancellation,
-    CodexIdentification,
+    CodexIdentificationConversation,
     CodexIdentificationError,
+    CodexRunOptions,
+    codex_models,
+    default_codex_options,
     identify_with_codex,
+    refine_id_with_codex,
+    refine_with_codex,
 )
 from observation_workbench.services.identify_action_presentation import (
     compact_observation_action_text,
@@ -86,7 +92,10 @@ from observation_workbench.services.vision_taxonomy import (
     resolve_vision_taxa,
 )
 from observation_workbench.storage.settings import AppSettings
-from observation_workbench.ui.codex_identification_panel import CodexIdentificationPanel
+from observation_workbench.ui.codex_identification_panel import (
+    CodexIdentificationDialog,
+    CodexIdentificationPanel,
+)
 from observation_workbench.ui.identify_add_id_dialog import IdentifyAddIDDialog
 from observation_workbench.ui.identify_captive_dialog import IdentifyCaptiveDialog
 from observation_workbench.ui.identify_comment_dialog import IdentifyCommentDialog
@@ -97,6 +106,7 @@ from observation_workbench.ui.identify_read_error import (
     format_read_failure,
     show_safe_read_failure,
 )
+from observation_workbench.ui.identify_setup_dialog import IdentifySetupDialog
 from observation_workbench.ui.identify_shortcuts import IdentifyShortcutsDialog
 from observation_workbench.ui.mycomap_vision_family_dialog import (
     MycomapVisionFamilyDialog,
@@ -297,19 +307,13 @@ class _CodexIdentificationSignals(QObject):
 class _CodexIdentificationWorker(QRunnable):
     def __init__(
         self,
-        executable: str,
-        observation: StudyObservation,
-        photo: StudyPhoto,
-        client: INatClient,
-        cache: ImageCache,
+        observation_id: int,
+        task: Callable[[], CodexIdentificationConversation],
         cancelled: CodexCancellation,
     ) -> None:
         super().__init__()
-        self._executable = executable
-        self._observation = observation
-        self._photo = photo
-        self._client = client
-        self._cache = cache
+        self._observation_id = observation_id
+        self._task = task
         self._cancelled = cancelled
         self.signals = _CodexIdentificationSignals()
 
@@ -317,31 +321,24 @@ class _CodexIdentificationWorker(QRunnable):
         if self._cancelled.is_set():
             return
         try:
-            result = identify_with_codex(
-                self._executable,
-                self._observation,
-                self._photo,
-                self._client,
-                self._cache,
-                self._cancelled,
-            )
+            result = self._task()
         except CodexIdentificationError as exc:
-            self.signals.finished.emit(self._observation.obs_id, None, str(exc))
+            self.signals.finished.emit(self._observation_id, None, str(exc))
         except OSError:
             self.signals.finished.emit(
-                self._observation.obs_id,
+                self._observation_id,
                 None,
                 "Could not start or prepare the Codex CLI.",
             )
         # Return the queue item even on unexpected failures.
         except Exception:  # noqa: BLE001
             self.signals.finished.emit(
-                self._observation.obs_id,
+                self._observation_id,
                 None,
                 "Could not prepare a Codex identification.",
             )
         else:
-            self.signals.finished.emit(self._observation.obs_id, result, "")
+            self.signals.finished.emit(self._observation_id, result, "")
 
 
 class _VisionTaxonomySignals(QObject):
@@ -489,12 +486,14 @@ class IdentifyWindow(QMainWindow):
         read_auth_provider: Callable[[], str],
         parent: QWidget | None = None,
         action_manager: IdentifyActionManager | None = None,
+        metadata_client: INatClient | None = None,
     ) -> None:
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self._session = session
         self._settings = settings
         self._client = client
+        self._metadata_client = metadata_client
         self._cache = cache
         self._read_auth_provider = read_auth_provider
         self._action_manager = action_manager
@@ -559,8 +558,12 @@ class IdentifyWindow(QMainWindow):
         self._vision_family_generations: dict[int, int] = {}
         self._vision_family_pending_generations: dict[int, int] = {}
         self._vision_family_live_signals: set[_VisionTaxonomySignals] = set()
-        self._codex_results: dict[int, CodexIdentification] = {}
+        self._codex_results: dict[int, CodexIdentificationConversation] = {}
+        # The observation each conversation is about; Refine ID needs its location.
+        self._codex_observations: dict[int, StudyObservation] = {}
         self._codex_errors: dict[int, str] = {}
+        self._codex_followups: set[int] = set()
+        self._codex_dialog: CodexIdentificationDialog | None = None
         self._codex_live_signals: set[_CodexIdentificationSignals] = set()
         self._codex_cancelled = CodexCancellation()
 
@@ -624,6 +627,9 @@ class IdentifyWindow(QMainWindow):
         header_font.setBold(True)
         self._header.setFont(header_font)
         header_row.addWidget(self._header, 1)
+        add_observations = QPushButton("Add observations…", self)
+        add_observations.clicked.connect(self._open_add_observations)
+        header_row.addWidget(add_observations, 0, Qt.AlignmentFlag.AlignTop)
         self._show_reviewed_checkbox = QCheckBox("Show reviewed", self)
         self._show_reviewed_checkbox.toggled.connect(self._on_show_reviewed_toggled)
         header_row.addWidget(self._show_reviewed_checkbox, 0, Qt.AlignmentFlag.AlignTop)
@@ -703,6 +709,7 @@ class IdentifyWindow(QMainWindow):
         self._vision_panel.top_name_requested.connect(self._apply_vision_top_name)
         right_layout.addWidget(self._vision_panel, 0)
         self._codex_panel = CodexIdentificationPanel(right_side)
+        self._codex_panel.popout_requested.connect(self._open_codex_dialog)
         self._codex_panel.suggestion_requested.connect(self._apply_vision_top_name)
         self._codex_panel.id_comment_requested.connect(
             lambda body: self._copy_vision_results_to_id_comment(body, source="Codex")
@@ -1032,6 +1039,75 @@ class IdentifyWindow(QMainWindow):
         self._selected_photo_id = None
         self._show_current_observation(direction=step)
 
+    def _open_add_observations(self) -> None:
+        if self._closed:
+            return
+        token = self._current_detail_read_token()
+        login = ""
+        if token and self._action_manager is not None:
+            snapshot = self._action_manager.current_authentication()
+            if snapshot.authenticated:
+                login = snapshot.login
+        dialog = IdentifySetupDialog(
+            self._settings,
+            self._client,
+            token,
+            self,
+            metadata_client=self._metadata_client,
+            login=login,
+            user_id=self._current_user_id or 0,
+            append_to_queue=True,
+        )
+        dialog.session_ready.connect(self._append_observations)
+        codex_dialog = self._codex_dialog
+        if codex_dialog is not None and codex_dialog.isVisible():
+            codex_dialog.hide()
+        else:
+            codex_dialog = None
+        dialog.exec()
+        if codex_dialog is not None and self._codex_dialog is codex_dialog:
+            codex_dialog.show()
+
+    def _append_observations(self, loaded: IdentifySession) -> None:
+        if self._closed:
+            return
+        known_ids = set(self._vision_pending_items)
+        known_ids.update(item.observation_id for item in self._session.items)
+        was_empty = not self._session.items
+        added = []
+        for item in loaded.items:
+            observation_id = item.observation_id
+            if observation_id in known_ids:
+                continue
+            known_ids.add(observation_id)
+            added.append(item)
+            self._detail_states[observation_id] = _DetailState()
+            self._observation_refresh_versions[observation_id] = 0
+
+        if not added:
+            self.statusBar().showMessage(
+                "These observations are already in the queue.", 8000
+            )
+            return
+        self._session.items.extend(added)
+        self._prefetch.append_observations([item.observation for item in added])
+        if was_empty:
+            self._observation_index = self._initial_observation_index()
+            self._show_current_observation()
+        else:
+            self._update_header()
+            self._prefetch.prefetch_identify_position(
+                self._observation_index,
+                self._photo_index,
+                self._session.plan.prefetch_radius,
+                direction=self._navigation_direction,
+            )
+            self._load_nearby_details()
+            self._derive_network_status()
+        count = len(added)
+        label = "observation" if count == 1 else "observations"
+        self.statusBar().showMessage(f"Added {count:,} {label} to the queue.", 8000)
+
     def _request_mycomap_vision(self) -> None:
         if self._closed or not self._session.items:
             return
@@ -1107,7 +1183,10 @@ class IdentifyWindow(QMainWindow):
             return
         item = self._session.items[self._observation_index]
         observation_id = item.observation_id
-        if observation_id in self._vision_pending_items:
+        if (
+            observation_id in self._vision_pending_items
+            or observation_id in self._codex_followups
+        ):
             return
         photo = self._current_photo()
         if photo is None or not photo.url_square:
@@ -1125,38 +1204,56 @@ class IdentifyWindow(QMainWindow):
             )
             return
 
-        worker = _CodexIdentificationWorker(
+        task = partial(
+            identify_with_codex,
             executable,
             item.observation,
             photo,
             self._client,
             self._cache,
             self._codex_cancelled,
+            default_codex_options(codex_models()),
         )
-        signals = worker.signals
-        self._codex_live_signals.add(signals)
-        signals.finished.connect(
-            lambda loaded_id, result, error, source=signals: (
-                self._codex_identification_finished(source, loaded_id, result, error)
-            )
-        )
+        if self._codex_dialog and self._codex_dialog.observation_id == observation_id:
+            self._discard_codex_dialog()
         self._codex_results.pop(observation_id, None)
         self._codex_errors.pop(observation_id, None)
+        self._codex_observations[observation_id] = item.observation
         self._defer_for_vision_lookup(item)
-        _CODEX_IDENTIFICATION_POOL.start(worker)
+        self._start_codex_worker(
+            observation_id, task, self._codex_identification_finished
+        )
         self.statusBar().showMessage(
             f"Codex is analyzing observation #{observation_id} in the background.", 8000
         )
 
+    def _start_codex_worker(
+        self,
+        observation_id: int,
+        task: Callable[[], CodexIdentificationConversation],
+        finished: Callable[[int, CodexIdentificationConversation | None, str], None],
+    ) -> None:
+        worker = _CodexIdentificationWorker(observation_id, task, self._codex_cancelled)
+        signals = worker.signals
+        self._codex_live_signals.add(signals)
+
+        def complete(
+            loaded_id: int, result: CodexIdentificationConversation | None, error: str
+        ) -> None:
+            self._codex_live_signals.discard(signals)
+            if not self._closed:
+                finished(loaded_id, result, error)
+
+        signals.finished.connect(complete, Qt.ConnectionType.QueuedConnection)
+        _CODEX_IDENTIFICATION_POOL.start(worker)
+
     def _codex_identification_finished(
         self,
-        signals: _CodexIdentificationSignals,
         observation_id: int,
-        result: CodexIdentification | None,
+        result: CodexIdentificationConversation | None,
         error: str,
     ) -> None:
-        self._codex_live_signals.discard(signals)
-        if self._closed or observation_id not in self._vision_pending_items:
+        if observation_id not in self._vision_pending_items:
             return
         if result is not None:
             self._codex_results[observation_id] = result
@@ -1165,6 +1262,139 @@ class IdentifyWindow(QMainWindow):
             self._codex_errors[observation_id] = f"{error}\n\nPress C to try again."
             ready_text = "returned an error"
         self._complete_vision_lookup(observation_id, "Codex", ready_text)
+
+    def _open_codex_dialog(self) -> None:
+        if self._closed or not self._session.items:
+            return
+        observation_id = self._current_observation().obs_id
+        conversation = self._codex_results.get(observation_id)
+        if conversation is None:
+            return
+        dialog = self._codex_dialog
+        if dialog is None or dialog.observation_id != observation_id:
+            self._discard_codex_dialog()
+            dialog = CodexIdentificationDialog(observation_id, conversation, self)
+            self._codex_dialog = dialog
+            dialog.followup_requested.connect(self._request_codex_followup)
+            dialog.refine_requested.connect(self._request_codex_refine)
+            dialog.suggestion_requested.connect(self._apply_vision_top_name)
+            dialog.id_comment_requested.connect(
+                lambda body: self._copy_vision_results_to_id_comment(
+                    body, source="Codex"
+                )
+            )
+            dialog.set_request_state(busy=observation_id in self._codex_followups)
+        dialog.set_current_observation(True)
+        dialog.showNormal()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _discard_codex_dialog(self) -> None:
+        if self._codex_dialog is not None:
+            self._codex_dialog.close()
+            self._codex_dialog.deleteLater()
+            self._codex_dialog = None
+
+    def _request_codex_followup(self, question: str, options: CodexRunOptions) -> None:
+        self._start_codex_conversation_turn(
+            lambda executable, conversation: partial(
+                refine_with_codex,
+                executable,
+                conversation,
+                question,
+                self._client,
+                self._cache,
+                self._codex_cancelled,
+                options,
+            ),
+            self._codex_followup_finished,
+        )
+
+    def _request_codex_refine(self, options: CodexRunOptions) -> None:
+        dialog = self._codex_dialog
+        if dialog is None:
+            return
+        observation = self._latest_observation(dialog.observation_id)
+        if observation is None:
+            return
+        self._start_codex_conversation_turn(
+            lambda executable, conversation: partial(
+                refine_id_with_codex,
+                executable,
+                observation,
+                conversation,
+                self._client,
+                self._cache,
+                self._codex_cancelled,
+                options,
+            ),
+            partial(self._codex_followup_finished, clear_question=False),
+        )
+
+    def _latest_observation(self, observation_id: int) -> StudyObservation | None:
+        """The freshest copy of an observation, wherever it is in the queue.
+
+        A refresh replaces queue items, e.g. adding public coordinates after
+        Codex first ran, so prefer the queued copy over the one stored then.
+        """
+        pending = self._vision_pending_items.get(observation_id)
+        if pending is not None:
+            return pending.observation
+        for item in self._session.items:
+            if item.observation_id == observation_id:
+                return item.observation
+        return self._codex_observations.get(observation_id)
+
+    def _start_codex_conversation_turn(
+        self,
+        make_task: Callable[
+            [str, CodexIdentificationConversation],
+            Callable[[], CodexIdentificationConversation],
+        ],
+        finished: Callable[[int, CodexIdentificationConversation | None, str], None],
+    ) -> None:
+        dialog = self._codex_dialog
+        if self._closed or dialog is None:
+            return
+        observation_id = dialog.observation_id
+        conversation = self._codex_results.get(observation_id)
+        if conversation is None or observation_id in self._codex_followups:
+            return
+        executable = shutil.which("codex")
+        if executable is None:
+            dialog.set_request_state(error="Codex CLI was not found on your PATH.")
+            return
+        self._codex_followups.add(observation_id)
+        dialog.set_request_state(busy=True)
+        self._update_vision_action_availability()
+        self._start_codex_worker(
+            observation_id, make_task(executable, conversation), finished
+        )
+
+    def _codex_followup_finished(
+        self,
+        observation_id: int,
+        result: CodexIdentificationConversation | None,
+        error: str,
+        *,
+        clear_question: bool = True,
+    ) -> None:
+        self._codex_followups.discard(observation_id)
+        if result is not None:
+            self._codex_results[observation_id] = result
+        dialog = self._codex_dialog
+        if dialog is not None and dialog.observation_id == observation_id:
+            if result is not None:
+                dialog.finish_followup(result, clear_question=clear_question)
+            dialog.set_request_state(error=error)
+        elif error:
+            self.statusBar().showMessage(
+                f"Codex follow-up for observation #{observation_id} failed. {error}",
+                12000,
+            )
+        self._update_vision_action_availability()
+        if self._session.items and self._current_observation().obs_id == observation_id:
+            self._update_codex_panel(observation_id)
 
     def _defer_for_vision_lookup(self, item: IdentifySessionItem) -> None:
         observation_id = item.observation_id
@@ -1228,13 +1458,25 @@ class IdentifyWindow(QMainWindow):
             and self._current_observation().obs_id not in self._vision_pending_items
         )
         self._vision_action.setEnabled(available)
-        self._codex_action.setEnabled(available)
+        self._codex_action.setEnabled(
+            available
+            and self._current_observation().obs_id not in self._codex_followups
+        )
+        if self._codex_dialog is not None:
+            self._codex_dialog.set_current_observation(
+                bool(
+                    not self._closed
+                    and self._session.items
+                    and self._current_observation().obs_id
+                    == self._codex_dialog.observation_id
+                )
+            )
 
     def _update_codex_panel(self, observation_id: int) -> None:
-        result = self._codex_results.get(observation_id)
+        conversation = self._codex_results.get(observation_id)
         error = self._codex_errors.get(observation_id)
-        if result is not None:
-            self._codex_panel.show_result(result)
+        if conversation is not None:
+            self._codex_panel.show_result(conversation.identification)
         elif error:
             self._codex_panel.show_error(error)
         else:
@@ -3488,6 +3730,15 @@ class IdentifyWindow(QMainWindow):
         )
         self._add_id_dialog = dialog
         self._refresh_action_entry_availability()
+        codex_dialog = self._codex_dialog
+        if codex_dialog is not None and codex_dialog.isVisible():
+            codex_dialog.hide()
+
+            def restore_codex_dialog() -> None:
+                if self._codex_dialog is codex_dialog:
+                    codex_dialog.show()
+
+            dialog.finished.connect(restore_codex_dialog)
         dialog.show()
         draft = self._add_id_draft
         if (
@@ -3936,6 +4187,7 @@ class IdentifyWindow(QMainWindow):
         self._closed = True
         self._generation += 1
         self._codex_cancelled.cancel()
+        self._discard_codex_dialog()
         self._update_vision_action_availability()
         self._agree_operation = None
         self._agree_resolution_request_id = None

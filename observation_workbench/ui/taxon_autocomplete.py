@@ -3,7 +3,11 @@
 Both the study filter and Identify action entry use this small control so a
 taxon is always selected from an API result carrying its numeric iNaturalist
 ID.  When a :class:`LocalTaxonomy` is supplied, suggestions come from the
-local name index synchronously and the network is only asked on a local miss.
+local name index synchronously.  The network is still asked (after the usual
+debounce) unless a local name matches the query exactly, because the index is
+mostly Fungi: "Heteroptera" prefix-matches only *Pandora heteropterae* locally,
+and the suborder itself has to come from iNaturalist.  Network results are
+merged below the local ones.
 Network work stays in a QRunnable and results are correlated with the text
 generation that started them.
 """
@@ -12,7 +16,7 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from PySide6.QtCore import (
     QEvent,
@@ -168,6 +172,11 @@ class TaxonAutocompleteField(QWidget):
         self._local_taxonomy = local_taxonomy
         # Taxon IDs offered by the network fallback rather than the local index.
         self._remote_taxon_ids: set[int] = set()
+        # Local suggestions on screen while the network search is pending.
+        self._local_items: tuple[TaxonAutocompleteItem, ...] = ()
+        # Edit generation whose suggestions the user closed with Escape; late
+        # network results update the list but must not reopen it.
+        self._dismissed_generation = -1
         self._include_common_names = include_common_names
         self._pool = QThreadPool.globalInstance()
         self._generation = 0
@@ -281,10 +290,20 @@ class TaxonAutocompleteField(QWidget):
                     self._suggestion_activated(current)
                     return True
             if event.key() == Qt.Key.Key_Escape:
-                self._hide_suggestions()
+                self._dismiss_suggestions()
                 return True
+        elif (
+            watched is self.line_edit
+            and event.key() == Qt.Key.Key_Down
+            and self._items
+            and self._dismissed_generation == self._generation
+        ):
+            # Down reopens suggestions the user dismissed.
+            self._dismissed_generation = -1
+            self._show_suggestions()
+            return True
         if watched is self._suggestions and event.key() == Qt.Key.Key_Escape:
-            self._hide_suggestions()
+            self._dismiss_suggestions()
             self.line_edit.setFocus()
             return True
         return super().eventFilter(watched, event)
@@ -302,6 +321,7 @@ class TaxonAutocompleteField(QWidget):
         self._hide_suggestions()
         self._clear_selection()
         self.search_status_changed.emit("")
+        self._local_items = ()
         if len(text.strip()) >= 2 and not self._search_local(text.strip()):
             self._timer.start(300)
 
@@ -329,8 +349,14 @@ class TaxonAutocompleteField(QWidget):
         self._pool.start(worker)
 
     def _search_local(self, query: str) -> bool:
-        """Answer from the local name index; False means ask the network."""
+        """Show local-index suggestions; False means also ask the network.
+
+        Only an exact local name match ends the search: a prefix hit such as
+        *Pandora heteropterae* for "Heteroptera" must not hide a non-fungal
+        taxon that only the network knows.
+        """
         local = self._local_taxonomy
+        self._local_items = ()
         if self._closed or local is None or not local.ready:
             return False
         started = time.perf_counter()
@@ -352,11 +378,14 @@ class TaxonAutocompleteField(QWidget):
         )
         if not items:
             return False
-        self._timer.stop()
+        self._local_items = items
         self._apply_result(
             TaxonAutocompleteResult(self._generation, items, query=query)
         )
-        return True
+        if self._selected_item is not None or _has_exact_match(items, query):
+            self._timer.stop()
+            return True
+        return False
 
     @Slot(object)
     def _search_finished(self, result: object) -> None:
@@ -365,6 +394,26 @@ class TaxonAutocompleteField(QWidget):
             self._live_signals.discard(signals)
         if isinstance(result, TaxonAutocompleteResult) and not result.diagnostic:
             self._remote_taxon_ids.update(item.taxon_id for item in result.items)
+        if (
+            isinstance(result, TaxonAutocompleteResult)
+            and self._local_items
+            and result.generation == self._generation
+        ):
+            if self._selected_item is not None:
+                # A local suggestion was chosen while the network was asked.
+                return
+            if result.diagnostic or not result.items:
+                # Keep the local suggestions already on screen.
+                log.debug(
+                    "Network taxon search for %r added nothing to local results (%s)",
+                    result.query,
+                    result.diagnostic or "no results",
+                )
+                return
+            result = replace(
+                result,
+                items=_merge_items(self._local_items, result.items, result.query),
+            )
         self._apply_result(result)
 
     def _apply_result(self, result: object) -> None:
@@ -414,7 +463,12 @@ class TaxonAutocompleteField(QWidget):
         if len(exact_matches) == 1:
             self._select_item(exact_matches[0])
             return
-        if self.isVisible():
+        if self._dismissed_generation == self._generation:
+            log.debug(
+                "Keeping dismissed taxon suggestions closed for generation %s",
+                result.generation,
+            )
+        elif self.isVisible():
             self._show_suggestions()
             log.debug(
                 "Showing %s inline taxon autocomplete suggestion(s) for generation %s",
@@ -430,12 +484,20 @@ class TaxonAutocompleteField(QWidget):
             )
 
     def _show_suggestions(self) -> None:
+        # Network results can refresh the list while the user is arrowing
+        # through local ones; keep the highlighted taxon highlighted.
+        current = self._suggestions.currentItem()
+        current_id = (
+            current.data(Qt.ItemDataRole.UserRole) if current is not None else None
+        )
         self._suggestions.clear()
         for item in self._items:
             row = QListWidgetItem(self._completion_text(item))
             row.setData(Qt.ItemDataRole.UserRole, item.taxon_id)
             row.setToolTip(item.selection_text)
             self._suggestions.addItem(row)
+            if current_id is not None and item.taxon_id == current_id:
+                self._suggestions.setCurrentItem(row)
         row_height = max(
             self._suggestions.sizeHintForRow(0),
             self._suggestions.fontMetrics().height() + 8,
@@ -447,6 +509,10 @@ class TaxonAutocompleteField(QWidget):
         )
         self._suggestions_label.show()
         self._suggestions.show()
+
+    def _dismiss_suggestions(self) -> None:
+        self._dismissed_generation = self._generation
+        self._hide_suggestions()
 
     def _hide_suggestions(self) -> None:
         self._suggestions_label.hide()
@@ -498,3 +564,37 @@ class TaxonAutocompleteField(QWidget):
         if item.rank:
             return f"{name} · {item.rank} · #{item.taxon_id}"
         return f"{name} · #{item.taxon_id}"
+
+
+def _normalized(text: str) -> str:
+    return " ".join(text.casefold().split())
+
+
+def _has_exact_match(items: tuple[TaxonAutocompleteItem, ...], query: str) -> bool:
+    """True when some suggestion's name, synonym or common name is the query."""
+    wanted = _normalized(query)
+    return any(
+        wanted
+        in {
+            _normalized(item.scientific_name),
+            _normalized(item.matched_name),
+            _normalized(item.preferred_common_name),
+        }
+        for item in items
+    )
+
+
+def _merge_items(
+    local_items: tuple[TaxonAutocompleteItem, ...],
+    remote_items: tuple[TaxonAutocompleteItem, ...],
+    query: str,
+) -> tuple[TaxonAutocompleteItem, ...]:
+    """Exact scientific-name matches first, then local, then new network items."""
+    wanted = _normalized(query)
+    merged: dict[int, TaxonAutocompleteItem] = {}
+    for item in (*remote_items, *local_items):
+        if _normalized(item.scientific_name) == wanted:
+            merged.setdefault(item.taxon_id, item)
+    for item in (*local_items, *remote_items):
+        merged.setdefault(item.taxon_id, item)
+    return tuple(merged.values())

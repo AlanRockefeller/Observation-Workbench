@@ -1997,6 +1997,7 @@ class MainWindow(QMainWindow):
             self._disk_cache,
             self._current_identify_read_token,
             action_manager=self._identify_actions,
+            metadata_client=self._summary_client,
         )
         self._identify_windows.add(window)
         window.destroyed.connect(
