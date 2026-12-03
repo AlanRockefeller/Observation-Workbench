@@ -212,6 +212,9 @@ class CodexIdentificationDialog(QDialog):
             if preferred not in model.efforts:
                 preferred = model.default_effort
         else:
+            if not self._model.currentData():
+                # The CLI picks the model, so let it pick the effort as well.
+                preferred = ""
             self._effort.addItem(preferred or "Default", preferred)
         self._effort.setCurrentIndex(max(0, self._effort.findData(preferred)))
 

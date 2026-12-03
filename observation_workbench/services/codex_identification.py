@@ -838,7 +838,8 @@ def refine_id_with_codex(
         )
     if dropped:
         question.append(
-            f"Older close-ups no longer attached (limit {_MAX_CONVERSATION_CROPS}): "
+            f"Older close-ups no longer attached (limit {_MAX_CONVERSATION_CROPS}; "
+            "request one again in zoom_requests to reattach it): "
             + "; ".join(
                 f"photo {crop.photo} ({crop.feature or 'requested region'})"
                 for crop in dropped

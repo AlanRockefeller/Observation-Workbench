@@ -448,6 +448,11 @@ class CodexDialogTests(unittest.TestCase):
         dialog._send.click()
         request = codex.CodexRunOptions("gpt-6.2-astra", "high")
         sent.assert_called_once_with("What about Amanita?", request)
+        # Switching to the CLI default model also leaves effort to the CLI.
+        dialog._model.setCurrentIndex(dialog._model.findData(""))
+        self.assertEqual(dialog._options(), codex.CodexRunOptions("", ""))
+        dialog._model.setCurrentText("gpt-6.2-astra")
+        dialog._effort.setCurrentText("high")
         dialog.set_request_state(busy=True)
         self.assertFalse(dialog._send.isEnabled())
         dialog.set_request_state(error="Codex timed out.")

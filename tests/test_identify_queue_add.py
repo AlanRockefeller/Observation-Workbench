@@ -38,6 +38,12 @@ class IdentifyAppendQueueTests(unittest.TestCase):
             [("id", "56,34")],
         )
         self.assertIsNone(_parse_queue_input("12, unknown"))
+        self.assertEqual(
+            _parse_queue_input(
+                "34,https://www.inaturalist.org/observations/12,56"
+            ).params,
+            [("id", "34,12,56")],
+        )
         # A comma inside a URL's query is not another pasted observation.
         self.assertNotIn(
             ("id", "12,34"),

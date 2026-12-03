@@ -221,8 +221,9 @@ iNaturalist: it counts verifiable observations of each within 100 km of the
 observation's public coordinates and lists the most-recorded species of the suggested
 genus there. It also crops the full-resolution photos to any close-ups Codex asked
 for (such as a stem base or gill edge). Codex then revises the identification and
-the default comment using those records and crops. Later chat turns keep the crops
-attached.
+the default comment using those records and crops. Later chat turns keep the six
+most recent close-ups attached; older ones are named in the transcript, and Codex can
+ask for them again on the next Refine ID.
 
 ## Authenticated Identification
 
