@@ -98,6 +98,7 @@ from observation_workbench.ui.external_links import open_external_url_silently
 from observation_workbench.ui.visual_bulk_thumbnails import (
     ThumbnailLoader,
     bucket_for_pixels,
+    retire_pool,
 )
 
 log = logging.getLogger(__name__)
@@ -481,7 +482,9 @@ class VisualBulkIdWindow(QMainWindow):
         self._open_viewer = open_viewer
         self._closed = False
         self._generation = 0
-        self._pool = QThreadPool(self)
+        # Unparented: on close the pool is retired, not destroyed, so a running
+        # network read can never block the GUI in QThreadPool's destructor.
+        self._pool = QThreadPool()
         self._pool.setMaxThreadCount(1)
         self._live_signals: set[_PageSignals] = set()
         self._loading = False
@@ -490,6 +493,20 @@ class VisualBulkIdWindow(QMainWindow):
         self._session_key = session_key(
             login, config.source_key, config.target_taxon_id
         )
+        previous = db.get_visual_bulk_session(self._session_key)
+        previous_config = (
+            VisualBulkConfig.from_json(str(previous.get("config_json") or ""))
+            if previous
+            else None
+        )
+        if (
+            previous_config is not None
+            and previous_config.exclude_identified != config.exclude_identified
+        ):
+            # The saved cursor was advanced under the other exclusion policy
+            # (excluded IDs are never stored), so page again from the start.
+            # Already-known tiles keep their positions; append dedupes them.
+            db.update_visual_bulk_session(self._session_key, cursor=0, exhausted=0)
         self._session = db.upsert_visual_bulk_session(
             self._session_key,
             account_login=login,
@@ -573,7 +590,9 @@ class VisualBulkIdWindow(QMainWindow):
         self._install_shortcuts()
         self._manager.action_changed.connect(self._on_action_changed)
         self._manager.paused.connect(self._on_manager_paused)
-        self._manager.authentication_context_changed.connect(self._update_banner)
+        self._manager.authentication_context_changed.connect(
+            self._on_authentication_context_changed
+        )
         self._manager.verification_completed.connect(self._on_verification_completed)
 
         self._restore_session()
@@ -716,6 +735,12 @@ class VisualBulkIdWindow(QMainWindow):
 
     def _load_next(self) -> None:
         if self._closed or self._loading:
+            return
+        if not self._account_ok():
+            # Page and restore reads resolve viewer-scoped filters (e.g.
+            # reviewed=false) with the current token, so never read with
+            # another account's credentials into this account's session.
+            self._update_banner()
             return
         token = self._read_token()
         if self._restore_queue:
@@ -1061,6 +1086,7 @@ class VisualBulkIdWindow(QMainWindow):
             return
         if self._config.mode == MODE_SELECT and row.selected:
             row.selected = False
+            row.dna_confirmed = False
             self._model.touch(row.obs_id)
             self._schedule_counters()
             return
@@ -1159,6 +1185,9 @@ class VisualBulkIdWindow(QMainWindow):
                 self._message(f"#{row.obs_id} could not be queued: {exc}")
                 return None
             action_id = result.action_id
+            # The consent is now journaled in this action's guard; a later
+            # identification of this tile must ask again.
+            row.dna_confirmed = False
         row.action_id = action_id
         row.withdraw_action_id = None
         row.local_state = ""
@@ -1218,6 +1247,7 @@ class VisualBulkIdWindow(QMainWindow):
         for row in self._model.rows:
             if row.selected:
                 row.selected = False
+                row.dna_confirmed = False
         self._model.touch_all()
         self._schedule_counters()
 
@@ -1303,7 +1333,7 @@ class VisualBulkIdWindow(QMainWindow):
         if answer != QMessageBox.StandardButton.Yes:
             return
         for action_id in pending:
-            self._manager.cancel(action_id)
+            self._manager.cancel_unposted(action_id)
         self._refresh_all_statuses()
 
     def _verify_uncertain(self) -> None:
@@ -1351,7 +1381,7 @@ class VisualBulkIdWindow(QMainWindow):
                 "queued",
                 "failed_retryable",
             }:
-                self._manager.cancel(int(withdrawal["local_action_id"]))
+                self._manager.cancel_unposted(int(withdrawal["local_action_id"]))
                 self._message(f"Cancelled the withdrawal for #{obs_id}.")
                 return
             action = self._action_rows.get(row.action_id or -1)
@@ -1359,7 +1389,7 @@ class VisualBulkIdWindow(QMainWindow):
                 continue
             state = str(action.get("state") or "")
             if state in {"queued", "failed_retryable"}:
-                self._manager.cancel(int(action["local_action_id"]))
+                self._manager.cancel_unposted(int(action["local_action_id"]))
                 self._message(f"Cancelled the pending identification for #{obs_id}.")
                 return
             if state == "submitting":
@@ -1390,7 +1420,7 @@ class VisualBulkIdWindow(QMainWindow):
                 continue
             state = str(action.get("state") or "")
             if state in {"queued", "failed_retryable"}:
-                self._manager.cancel(int(action_id))
+                self._manager.cancel_unposted(int(action_id))
                 self._message(f"Cancelled the queued action for #{row.obs_id}.")
                 return
             if state == "submitting":
@@ -1570,15 +1600,18 @@ class VisualBulkIdWindow(QMainWindow):
         if row is not None:
             self._refresh_status(row)
         state = str(action.get("state") or "")
-        if (
-            state == "cancelled"
-            and row is not None
-            and row.action_id == action_id
-            and guard_skip_reason(action.get("last_error_json"))
-            in _REFRESH_ON_SKIP_REASONS
+        if row is not None and (
+            (
+                state == "cancelled"
+                and row.action_id == action_id
+                and guard_skip_reason(action.get("last_error_json"))
+                in _REFRESH_ON_SKIP_REASONS
+            )
+            or (state == "confirmed" and row.withdraw_action_id == action_id)
         ):
-            # The write-time guard saw a newer observation than the grid holds;
-            # re-read it so a second click is checked against current data.
+            # The grid's copy is stale (the guard saw newer data, or our ID was
+            # just withdrawn); re-read it so a second click is checked against
+            # current data.
             self._refresh_observation(obs_id)
         if state == "failed_retryable" and "authentication" in str(
             action.get("last_error_json") or ""
@@ -1779,7 +1812,7 @@ class VisualBulkIdWindow(QMainWindow):
         for signal_name, slot in (
             ("action_changed", self._on_action_changed),
             ("paused", self._on_manager_paused),
-            ("authentication_context_changed", self._update_banner),
+            ("authentication_context_changed", self._on_authentication_context_changed),
             ("verification_completed", self._on_verification_completed),
         ):
             try:
@@ -1787,13 +1820,30 @@ class VisualBulkIdWindow(QMainWindow):
             except (RuntimeError, TypeError):
                 pass
         self._thumbs.shutdown()
-        self._pool.clear()
+        retire_pool(self._pool)
         super().closeEvent(event)
 
     def authentication_changed(self) -> None:
         """Called by the main window after sign-in/out."""
-        self._update_banner()
+        self._on_authentication_context_changed()
         self._refresh_all_statuses()
+
+    def _on_authentication_context_changed(self, *_args) -> None:
+        if self._closed:
+            return
+        if self._loading:
+            # Drop any in-flight page/restore read: it may have been made with
+            # the previous account's token.  Nothing was committed yet, so the
+            # saved cursor and restore queue simply resume from where they were.
+            self._generation += 1
+            self._loading = False
+        self._update_banner()
+        if self._account_ok() and not self._load_error:
+            self._maybe_load_more()
+
+    @property
+    def session_key(self) -> str:
+        return self._session_key
 
 
 def _clamp_size(value) -> int:

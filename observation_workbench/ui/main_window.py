@@ -5532,8 +5532,20 @@ class MainWindow(QMainWindow):
         )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
+        config = dialog.config()
+        from observation_workbench.services.visual_bulk_id import session_key
+
+        key = session_key(login, config.source_key, config.target_taxon_id)
+        for existing in list(self._visual_bulk_windows):
+            # Two grids on one saved session would race on its paging cursor
+            # and each show only the rows it appended itself.
+            if getattr(existing, "session_key", None) == key:
+                existing.showMaximized()
+                existing.raise_()
+                existing.activateWindow()
+                return
         window = VisualBulkIdWindow(
-            dialog.config(),
+            config,
             login=login,
             settings=self._settings,
             client=self._client,

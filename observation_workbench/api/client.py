@@ -83,7 +83,7 @@ V2_OBSERVATION_VERIFICATION_FIELDS = (
     "faves:(user:(id:!t,login:!t)),"
     "identifications:(id:!t,uuid:!t,"
     "user:(id:!t,login:!t),taxon_id:!t,taxon:(id:!t),"
-    "body:!t,current:!t,created_at:!t),"
+    "body:!t,current:!t,disagreement:!t,created_at:!t),"
     "comments:(id:!t,uuid:!t,"
     "user:(id:!t,login:!t),body:!t,created_at:!t,hidden:!t),"
     "quality_metrics:(id:!t,metric:!t,agree:!t,"

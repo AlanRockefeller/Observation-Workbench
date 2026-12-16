@@ -152,9 +152,7 @@ class VisualBulkSetupDialog(_TargetTaxonAutocomplete, QDialog):
                 button = QPushButton(str(target["name"]))
                 button.setToolTip(f"taxon_id {target['id']}")
                 button.clicked.connect(
-                    lambda _checked=False, t=target: self._set_target_taxon(
-                        str(t["name"]), int(t["id"]), rank=str(t.get("rank") or "")
-                    )
+                    lambda _checked=False, t=target: self._choose_recent_target(t)
                 )
                 recent_layout.addWidget(button)
             recent_layout.addStretch(1)
@@ -225,7 +223,7 @@ class VisualBulkSetupDialog(_TargetTaxonAutocomplete, QDialog):
         self._target_timer = QTimer(self)
         self._target_timer.setSingleShot(True)
         self._target_timer.timeout.connect(self._fetch_target_autocomplete)
-        self._url_combo.editTextChanged.connect(lambda _t: self._url_timer.start(350))
+        self._url_combo.editTextChanged.connect(self._on_url_edited)
 
         # Restore the last options and selections.
         self._exclude_cb.setChecked(bool(state.get("exclude_identified", False)))
@@ -303,6 +301,27 @@ class VisualBulkSetupDialog(_TargetTaxonAutocomplete, QDialog):
     # ------------------------------------------------------------------
     # URL / source taxon
     # ------------------------------------------------------------------
+
+    def _on_url_edited(self, _text: str) -> None:
+        # Invalidate at once so "Open grid" can never accept the previously
+        # validated URL while the field already shows a different one.
+        self._source_gen += 1
+        self._source_query = None
+        self._source_taxon = None
+        self._source_taxon_id = None
+        self._source_provisional_name = ""
+        self._source_label.setText("Checking URL…")
+        self._update_start_enabled()
+        self._url_timer.start(350)
+
+    def _choose_recent_target(self, target: dict) -> None:
+        # An explicit choice wins over any autocomplete still in flight: stop
+        # the debounce and make pending results stale before they arrive.
+        self._target_timer.stop()
+        self._target_gen += 1
+        self._set_target_taxon(
+            str(target["name"]), int(target["id"]), rank=str(target.get("rank") or "")
+        )
 
     def _validate_url(self) -> None:
         self._source_gen += 1

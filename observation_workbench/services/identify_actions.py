@@ -925,6 +925,28 @@ class IdentifyActionManager(QObject):
             self._emit_summary()
         return changed
 
+    def cancel_unposted(self, action_id: int) -> bool:
+        """Cancel an action only while it is still known not to have been sent.
+
+        Unlike :meth:`cancel`, this never stops tracking an action whose
+        outcome became uncertain after the caller last looked at it: the state
+        transition is a compare-and-set restricted to queued/failed_retryable.
+        """
+        action = self._action(action_id)
+        if action is None:
+            return False
+        state = str(action["state"])
+        if state not in {"queued", "failed_retryable"}:
+            return False
+        changed = self._db.transition_identify_action(
+            int(action_id), (state,), "cancelled"
+        )
+        if changed:
+            self._dispatch_authorized_action_ids.discard(int(action_id))
+            self._emit_action_changed(action_id)
+            self._emit_summary()
+        return changed
+
     def verify_again(self, action_id: int) -> bool:
         """Run account preflight and a verification GET, never an unsafe write."""
         if self._shutting_down or self._running:
@@ -1778,10 +1800,15 @@ class IdentifyActionManager(QObject):
             if not target_taxon:
                 return ValueError("invalid_payload")
             target_body = str(payload.get("body") or "")
+            wants_disagreement = payload.get("disagreement") is True
         except Exception as exc:
             return exc
         for record in records:
             if record.get("current") is not True:
+                continue
+            if wants_disagreement and record.get("disagreement") is not True:
+                # A plain identification of the same taxon does not satisfy a
+                # requested explicit disagreement, so the write is still needed.
                 continue
             match = _match_identification_record(
                 record, identity, target_taxon, target_body

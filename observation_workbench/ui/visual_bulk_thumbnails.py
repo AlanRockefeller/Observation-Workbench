@@ -37,6 +37,19 @@ def bucket_for_pixels(device_pixels: int) -> str:
     return BUCKET_SMALL if device_pixels <= 260 else BUCKET_MEDIUM
 
 
+# Pools of closed windows, kept alive until their running jobs finish so
+# destroying them never blocks the GUI thread waiting on network I/O.
+_RETIRED_POOLS: list[QThreadPool] = []
+
+
+def retire_pool(pool: QThreadPool) -> None:
+    """Drop queued jobs and keep ``pool`` alive until its running jobs end."""
+    pool.clear()
+    _RETIRED_POOLS[:] = [p for p in _RETIRED_POOLS if p.activeThreadCount() > 0]
+    if pool.activeThreadCount() > 0:
+        _RETIRED_POOLS.append(pool)
+
+
 class _ThumbSignals(QObject):
     done = Signal(int, int, str, object)  # generation, photo_id, bucket, QImage|None
 
@@ -116,7 +129,8 @@ class ThumbnailLoader(QObject):
         self._client = client
         self._cache = cache
         self._max_bytes = max(8 * 1024 * 1024, int(max_bytes))
-        self._pool = QThreadPool(self)
+        # Unparented and retired on shutdown (see retire_pool).
+        self._pool = QThreadPool()
         self._pool.setMaxThreadCount(_MAX_THREADS)
         self._generation = 0
         self._pixmaps: OrderedDict[tuple[int, str], QPixmap] = OrderedDict()
@@ -126,9 +140,8 @@ class ThumbnailLoader(QObject):
 
     def shutdown(self) -> None:
         self._generation += 1
-        self._pool.clear()
         self._pending.clear()
-        self._pool.waitForDone(2000)
+        retire_pool(self._pool)
 
     def pixmap(self, photo_id: int, bucket: str) -> Optional[QPixmap]:
         """Best decoded thumbnail; falls back to the other rendition if loaded."""
