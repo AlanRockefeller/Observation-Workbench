@@ -1294,8 +1294,45 @@ class VisualBulkIdWindow(QMainWindow):
             self._message(f"Sign in as {self._login} before resuming.")
             self._update_banner()
             return
+        # Restored queued identifications may have been journaled under a
+        # different comment or safeguards (the session was reopened with new
+        # settings).  Never authorize those unchanged: replace each with an
+        # action carrying the current configuration first.
+        replaced: list[int] = []
+        held: set[int] = set()
+        for row in self._model.rows:
+            action = self._action_rows.get(row.action_id or -1)
+            if (
+                action is None
+                or action.get("state") != "queued"
+                or str(action.get("action_type")) != "identification"
+                or action_matches_config(
+                    action, self._config, dna_confirmed=row.dna_confirmed
+                )
+            ):
+                continue
+            if row.observation is None:
+                held.add(int(row.action_id))  # replace once it has loaded
+                continue
+            self._manager.cancel_unposted(int(row.action_id))
+            self._reload_action(int(row.action_id))
+            self._paused = True  # journal only; dispatch below in one batch
+            new_id = self._queue_row(row, record_undo=False)
+            if new_id is not None:
+                replaced.append(new_id)
         self._paused = False
-        self._dispatch(self._my_action_ids(("queued",)))
+        dispatch = [i for i in self._my_action_ids(("queued",)) if i not in held]
+        self._dispatch(dispatch)
+        if replaced:
+            self._message(
+                f"{len(replaced)} queued identification(s) were re-journaled with "
+                "the current comment and safeguards."
+            )
+        if held:
+            self._message(
+                f"{len(held)} queued identification(s) were made with other settings "
+                "and stay paused until their observations load; press Resume again."
+            )
         self._refresh_all_statuses()
 
     def _update_pause_button(self) -> None:
