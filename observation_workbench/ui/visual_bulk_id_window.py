@@ -157,7 +157,10 @@ class _Row:
 
     @property
     def display_status(self) -> str:
-        if self.selected and not self.status.status:
+        # Selection always wins: only tiles without a pending, posted or
+        # uncertain write can be selected, and every selected tile is
+        # submitted, so it must look selected whatever its last outcome was.
+        if self.selected:
             return STATUS_SELECTED
         return self.status.status
 
@@ -983,7 +986,7 @@ class VisualBulkIdWindow(QMainWindow):
             {
                 row.obs_id
                 for row in self._model.rows
-                if row.status.status in COMPLETED_STATUSES
+                if row.status.status in COMPLETED_STATUSES and not row.selected
             }
             if checked
             else set()
