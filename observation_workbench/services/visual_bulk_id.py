@@ -194,6 +194,38 @@ def _parse_results(
     return observations, raw_ids
 
 
+def action_matches_config(
+    action: Mapping[str, Any],
+    config: VisualBulkConfig,
+    *,
+    dna_confirmed: bool = False,
+) -> bool:
+    """Whether a journaled identification still carries the grid's intent.
+
+    A failed action is only re-queued unchanged when its target, comment and
+    write-time guard equal what the current configuration would journal now;
+    otherwise retrying it could post an old comment or skip a safeguard the
+    user has since turned on.
+    """
+    raw = action.get("payload_json")
+    try:
+        payload = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(payload, Mapping):
+        return False
+    try:
+        taxon_id = int(payload.get("taxon_id") or 0)
+    except (TypeError, ValueError):
+        return False
+    return (
+        taxon_id == int(config.target_taxon_id)
+        and str(payload.get("body") or "") == str(config.comment or "")
+        and payload.get("guard")
+        == config.guard(dna_confirmed=dna_confirmed).as_payload()
+    )
+
+
 def fetch_stable_page(
     client: INatClient,
     params: Sequence[tuple[str, str]],

@@ -79,6 +79,7 @@ from observation_workbench.services.visual_bulk_id import (
     StablePage,
     VisualBulkConfig,
     fetch_observations_by_ids,
+    action_matches_config,
     fetch_stable_page,
     item_status,
     local_click_check,
@@ -1151,11 +1152,22 @@ class VisualBulkIdWindow(QMainWindow):
         obs = row.observation
         assert obs is not None
         existing = self._action_rows.get(row.action_id or -1)
-        if existing is not None and existing.get("state") == "failed_retryable":
+        if (
+            existing is not None
+            and existing.get("state") == "failed_retryable"
+            and action_matches_config(
+                existing, self._config, dna_confirmed=row.dna_confirmed
+            )
+        ):
             # Same explicit selection, same intent: re-queue the known failure.
             self._manager.retry_definite_failures((int(existing["local_action_id"]),))
             action_id = int(existing["local_action_id"])
         else:
+            if existing is not None and existing.get("state") == "failed_retryable":
+                # The session was reopened with a different comment or
+                # safeguards: retire the old unposted action and journal a
+                # replacement that carries the current intent.
+                self._manager.cancel_unposted(int(existing["local_action_id"]))
             allowed, reason, disagreement = local_click_check(
                 obs, self._config, self._login, dna_confirmed=row.dna_confirmed
             )
@@ -1305,17 +1317,28 @@ class VisualBulkIdWindow(QMainWindow):
         if not self._account_ok():
             self._message(f"Sign in as {self._login} before retrying.")
             return
-        retryable = self._my_action_ids(("failed_retryable",))
-        requeued = list(self._manager.retry_definite_failures(retryable))
+        retryable = []
         for row in self._model.rows:
             action = self._action_rows.get(row.action_id or -1)
+            withdrawal = self._action_rows.get(row.withdraw_action_id or -1)
+            if withdrawal is not None and withdrawal.get("state") == "failed_retryable":
+                retryable.append(int(row.withdraw_action_id))
             if (
-                row.observation is not None
-                and action is not None
-                and action.get("state") == "failed_terminal"
-                and str(action.get("action_type")) == "identification"
+                action is None
+                or str(action.get("action_type")) != "identification"
+                or action.get("state") not in {"failed_retryable", "failed_terminal"}
             ):
+                continue
+            if action.get("state") == "failed_retryable" and action_matches_config(
+                action, self._config, dna_confirmed=row.dna_confirmed
+            ):
+                retryable.append(int(row.action_id))
+            elif row.observation is not None:
+                # Terminal failures, and retryable ones journaled under a
+                # different comment or safeguards, get a fresh action that
+                # carries the current configuration.
                 self._queue_row(row, record_undo=False)
+        requeued = list(self._manager.retry_definite_failures(retryable))
         for action_id in requeued:
             self._reload_action(action_id)
         if requeued and not self._paused:
