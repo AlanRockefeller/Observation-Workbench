@@ -335,6 +335,52 @@ class AppSettings:
         self._s.setValue("bulk_agree/tag_other_identifiers", v)
 
     # ------------------------------------------------------------------
+    # Visual Bulk Identify: recent URLs/targets/comments and options
+    # ------------------------------------------------------------------
+
+    VISUAL_BULK_HISTORY_MAX = 12
+
+    @property
+    def visual_bulk_state(self) -> dict:
+        """Setup history and options for Visual Bulk Identify (JSON object).
+
+        Keys: ``urls`` (list[str]), ``targets`` (list of {id, name, rank}),
+        ``comments`` (list[str]), ``exclude_identified``, ``skip_dna_barcode``,
+        ``require_source_match`` (bools), ``mode`` (str), ``thumbnail_size``
+        (int), ``hide_completed`` (bool).  Unknown or malformed values are
+        dropped so a damaged entry can never block the dialog from opening.
+        """
+        raw = self._s.value("visual_bulk/state", "", type=str)
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except (TypeError, ValueError):
+            parsed = {}
+        return parsed if isinstance(parsed, dict) else {}
+
+    @visual_bulk_state.setter
+    def visual_bulk_state(self, value: dict) -> None:
+        self._s.setValue(
+            "visual_bulk/state", json.dumps(value if isinstance(value, dict) else {})
+        )
+
+    def update_visual_bulk_state(self, **changes) -> dict:
+        state = self.visual_bulk_state
+        state.update(changes)
+        self.visual_bulk_state = state
+        return state
+
+    def remember_visual_bulk_history(self, key: str, entry, *, identity=None) -> None:
+        """Move ``entry`` to the front of the MRU list stored under ``key``."""
+        state = self.visual_bulk_state
+        existing = state.get(key)
+        items = existing if isinstance(existing, list) else []
+        ident = identity or (lambda item: item)
+        wanted = ident(entry)
+        items = [entry] + [item for item in items if ident(item) != wanted]
+        state[key] = items[: self.VISUAL_BULK_HISTORY_MAX]
+        self.visual_bulk_state = state
+
+    # ------------------------------------------------------------------
     # Bulk disagree setup defaults
     # ------------------------------------------------------------------
 

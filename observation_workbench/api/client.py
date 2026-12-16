@@ -1342,6 +1342,25 @@ class INatClient:
             "POST", "/identifications", api_token, json=payload
         )
 
+    def withdraw_identification_v2(
+        self,
+        api_token: str,
+        identification_uuid: str,
+    ) -> V2Response:
+        """Withdraw one of the account's identifications (``current=false``).
+
+        API v2's DELETE removes an identification completely; withdrawing is
+        the documented update of ``current`` to ``false``, which keeps the
+        record (and its comment) visible as withdrawn, like the website does.
+        """
+        payload: Dict[str, Any] = {
+            "identification": {"current": False},
+            "fields": {"id": True, "uuid": True},
+        }
+        return self._request_v2_auth(
+            "PUT", f"/identifications/{identification_uuid}", api_token, json=payload
+        )
+
     def create_comment_v2(
         self,
         api_token: str,

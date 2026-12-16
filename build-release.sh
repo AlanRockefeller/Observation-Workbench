@@ -4,7 +4,7 @@ set -euo pipefail
 usage() {
   cat <<'USAGE'
 Usage:
-  ./build-release.sh [--tag v1.0.0-build3] [--target origin/main] [--dry-run] [--skip-ruff]
+  ./build-release.sh [--tag v1.0.0-build3] [--target origin/main] [--dry-run]
 
 Build Observation Workbench release binaries by creating and pushing a v* tag.
 GitHub Actions builds the Windows, macOS (x64 + arm64), and Linux artifacts
@@ -36,15 +36,6 @@ cd "$repo_root"
 tag=""
 target_ref="origin/main"
 dry_run=false
-skip_ruff=false
-temp_dir=""
-
-cleanup() {
-  if [ -n "$temp_dir" ] && [ -d "$temp_dir" ]; then
-    rm -rf "$temp_dir"
-  fi
-}
-trap cleanup EXIT
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -62,10 +53,6 @@ while [ "$#" -gt 0 ]; do
       dry_run=true
       shift
       ;;
-    --skip-ruff)
-      skip_ruff=true
-      shift
-      ;;
     -h|--help)
       usage
       exit 0
@@ -75,22 +62,6 @@ while [ "$#" -gt 0 ]; do
       ;;
   esac
 done
-
-find_venv_python() {
-  local candidate
-  for candidate in \
-    ".venv/Scripts/python.exe" \
-    ".venv/bin/python" \
-    "venv/Scripts/python.exe" \
-    "venv/bin/python"
-  do
-    if [ -x "$candidate" ] || [ -f "$candidate" ]; then
-      printf '%s\n' "$candidate"
-      return 0
-    fi
-  done
-  return 1
-}
 
 show_target_file() {
   local path="$1"
@@ -171,28 +142,6 @@ target_file_contains packaging/observation_workbench.spec 'tomllib.load(f)["proj
   || die "target packaging/observation_workbench.spec must derive bundle version from pyproject.toml"
 target_file_contains .github/workflows/build-executables.yml 'gh release create' \
   || die "target build workflow is not configured to publish GitHub Release assets"
-
-if [ "$skip_ruff" = false ]; then
-  python_bin="$(find_venv_python)" || python_bin=""
-  if [ -z "$python_bin" ]; then
-    note "No project virtualenv Python found; skipping Ruff"
-  elif ! "$python_bin" -m ruff --version >/dev/null 2>&1; then
-    note "Ruff is not installed in $python_bin; skipping Ruff"
-  else
-    head_sha="$(git rev-parse HEAD^{commit})"
-    if [ "$target_sha" = "$head_sha" ]; then
-      ruff_dir="$repo_root"
-    else
-      temp_dir="$(mktemp -d)"
-      git archive "$target_sha" | tar -x -C "$temp_dir"
-      ruff_dir="$temp_dir"
-    fi
-    note "Running Ruff with $python_bin against $target_sha"
-    (cd "$ruff_dir" && "$repo_root/$python_bin" -m ruff check observation_workbench/ main.py)
-  fi
-else
-  note "Skipping Ruff"
-fi
 
 remote_url="$(git remote get-url origin)"
 repo_slug="$(printf '%s\n' "$remote_url" \

@@ -234,8 +234,9 @@ class HomePage(QWidget):
         column.addWidget(more)
         column.addWidget(
             _wrapped(
-                "The bulk tools always show you a preview and ask before changing "
-                "anything on iNaturalist."
+                "The bulk tools show you a preview and ask before changing anything "
+                "on iNaturalist; Visual bulk identify instead posts one "
+                "identification to each thumbnail you click, and nothing else."
             )
         )
 

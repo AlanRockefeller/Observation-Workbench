@@ -77,6 +77,36 @@ CREATE TABLE IF NOT EXISTS bulk_disagree_skip (
     reason      TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS visual_bulk_sessions (
+    session_key     TEXT PRIMARY KEY,
+    account_login   TEXT NOT NULL,
+    source_key      TEXT NOT NULL DEFAULT '',
+    display_url     TEXT NOT NULL DEFAULT '',
+    target_taxon_id INTEGER NOT NULL,
+    config_json     TEXT NOT NULL DEFAULT '{}',
+    cursor          INTEGER NOT NULL DEFAULT 0,
+    exhausted       INTEGER NOT NULL DEFAULT 0,
+    total_results   INTEGER NOT NULL DEFAULT 0,
+    excluded_count  INTEGER NOT NULL DEFAULT 0,
+    scroll_obs_id   INTEGER NOT NULL DEFAULT 0,
+    created_at      REAL NOT NULL,
+    updated_at      REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS visual_bulk_items (
+    session_key        TEXT NOT NULL,
+    obs_id             INTEGER NOT NULL,
+    position           INTEGER NOT NULL,
+    action_id          INTEGER,
+    withdraw_action_id INTEGER,
+    local_state        TEXT NOT NULL DEFAULT '',
+    note               TEXT NOT NULL DEFAULT '',
+    updated_at         REAL NOT NULL,
+    PRIMARY KEY (session_key, obs_id)
+);
+CREATE INDEX IF NOT EXISTS idx_visual_bulk_items_position
+    ON visual_bulk_items(session_key, position);
+
 CREATE TABLE IF NOT EXISTS taxon_lineage_cache (
     taxon_id    INTEGER PRIMARY KEY,
     taxon_rank  TEXT NOT NULL DEFAULT '',
@@ -100,7 +130,28 @@ TAXON_LINEAGE_CACHE_TTL = 365 * 24 * 60 * 60  # 1 year
 _SQL_VARIABLE_CHUNK = 500
 
 IDENTIFY_ACTION_TYPES = frozenset(
-    {"identification", "comment", "reviewed", "favorite", "quality_metric"}
+    {
+        "identification",
+        "comment",
+        "reviewed",
+        "favorite",
+        "quality_metric",
+        # Withdraw (set current=false on) one identification this account
+        # posted earlier.  Used by Visual Bulk Identify's undo.
+        "withdraw_identification",
+    }
+)
+# Optional write-time precondition journaled with an identification.  The
+# Identify action manager re-reads the observation immediately before the
+# unsafe POST and skips the write when any enabled condition no longer holds.
+IDENTIFICATION_GUARD_KEYS = frozenset(
+    {
+        "source_taxon_id",
+        "source_provisional_name",
+        "require_source_match",
+        "skip_dna_barcode",
+        "skip_if_identified",
+    }
 )
 # This gate supports only the "wild" Data Quality Assessment metric (the
 # Captive/Cultivated vote). Every quality_metric payload carries exactly one
@@ -419,12 +470,15 @@ def _validate_identify_payload(action_type: str, payload: Any) -> None:
         raise ValueError("Identify action payload must be a JSON object")
     if action_type == "identification":
         if (
-            set(payload) - {"taxon_id", "body", "disagreement"}
+            set(payload) - {"taxon_id", "body", "disagreement", "guard"}
             or "taxon_id" not in payload
         ):
             raise ValueError(
-                "Identification payload must contain taxon_id and optional body/disagreement"
+                "Identification payload must contain taxon_id and optional "
+                "body/disagreement/guard"
             )
+        if "guard" in payload:
+            _validate_identification_guard(payload["guard"])
         try:
             if int(payload["taxon_id"]) <= 0:
                 raise ValueError
@@ -436,6 +490,25 @@ def _validate_identify_payload(action_type: str, payload: Any) -> None:
             raise ValueError("Identification body must be text")
         if "disagreement" in payload and not isinstance(payload["disagreement"], bool):
             raise ValueError("Identification disagreement must be a boolean")
+        return
+    if action_type == "withdraw_identification":
+        if set(payload) != {"identification_uuid", "taxon_id"}:
+            raise ValueError(
+                "Withdrawal payload must contain exactly identification_uuid and taxon_id"
+            )
+        try:
+            UUID(str(payload["identification_uuid"]))
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise ValueError(
+                "Withdrawal identification_uuid must be a valid UUID"
+            ) from exc
+        if not isinstance(payload["identification_uuid"], str):
+            raise ValueError("Withdrawal identification_uuid must be text")
+        try:
+            if int(payload["taxon_id"]) <= 0:
+                raise ValueError
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Withdrawal taxon_id must be a positive integer") from exc
         return
     if action_type == "comment":
         if set(payload) != {"body"} or not isinstance(payload.get("body"), str):
@@ -459,6 +532,27 @@ def _validate_identify_payload(action_type: str, payload: Any) -> None:
         return
     if payload:
         raise ValueError(f"{action_type} actions do not accept a payload")
+
+
+def _validate_identification_guard(guard: Any) -> None:
+    """Validate the closed shape of a journaled identification precondition."""
+    if not isinstance(guard, dict) or set(guard) != IDENTIFICATION_GUARD_KEYS:
+        raise ValueError(
+            "Identification guard must contain exactly: "
+            + ", ".join(sorted(IDENTIFICATION_GUARD_KEYS))
+        )
+    source_taxon_id = guard["source_taxon_id"]
+    if (
+        isinstance(source_taxon_id, bool)
+        or not isinstance(source_taxon_id, int)
+        or source_taxon_id < 0
+    ):
+        raise ValueError("Identification guard source_taxon_id must be an int >= 0")
+    if not isinstance(guard["source_provisional_name"], str):
+        raise ValueError("Identification guard source_provisional_name must be text")
+    for key in ("require_source_match", "skip_dna_barcode", "skip_if_identified"):
+        if not isinstance(guard[key], bool):
+            raise ValueError(f"Identification guard {key} must be a boolean")
 
 
 def _validate_identify_state(state: str) -> None:
@@ -768,7 +862,14 @@ class CacheDB:
             return False
         # sqlite_master stores the DDL verbatim, and this table's DDL is always
         # produced by _identify_actions_table_sql, so an exact match is safe.
-        return "CHECK(state IN (" not in str(row["sql"] or "")
+        sql = str(row["sql"] or "")
+        if "CHECK(state IN (" not in sql:
+            return True
+        # A table built before an action type was added still carries the old
+        # closed set in its CHECK; rebuild it so the new type can be journaled.
+        return any(
+            f"'{action_type}'" not in sql for action_type in IDENTIFY_ACTION_TYPES
+        )
 
     # ------------------------------------------------------------------
     # Query cache
@@ -986,9 +1087,14 @@ class CacheDB:
     ) -> IdentifyEnqueueResult:
         """Atomically deduplicate a durable identification or comment action."""
         prepared = _validate_identify_action(action)
-        if prepared["action_type"] not in {"identification", "comment"}:
+        if prepared["action_type"] not in {
+            "identification",
+            "comment",
+            "withdraw_identification",
+        }:
             raise ValueError(
-                "This enqueue method accepts identification or comment actions only"
+                "This enqueue method accepts identification, withdrawal, or "
+                "comment actions only"
             )
 
         conn = self._conn()
@@ -1553,6 +1659,183 @@ class CacheDB:
             "SELECT obs_id FROM bulk_disagree_skip ORDER BY skipped_at DESC"
         ).fetchall()
         return [r["obs_id"] for r in rows]
+
+    # ------------------------------------------------------------------
+    # Visual Bulk Identify review sessions.  Only observation IDs, grid
+    # positions, journal action IDs and short skip reasons are stored here;
+    # identification status is derived from the Identify journal.
+    # ------------------------------------------------------------------
+
+    _VISUAL_BULK_SESSION_COLUMNS = frozenset(
+        {
+            "display_url",
+            "config_json",
+            "cursor",
+            "exhausted",
+            "total_results",
+            "excluded_count",
+            "scroll_obs_id",
+        }
+    )
+    _VISUAL_BULK_ITEM_COLUMNS = frozenset(
+        {"action_id", "withdraw_action_id", "local_state", "note"}
+    )
+
+    def get_visual_bulk_session(self, session_key: str) -> Optional[Dict[str, Any]]:
+        row = (
+            self._conn()
+            .execute(
+                "SELECT * FROM visual_bulk_sessions WHERE session_key=?",
+                (str(session_key),),
+            )
+            .fetchone()
+        )
+        return dict(row) if row is not None else None
+
+    def upsert_visual_bulk_session(
+        self,
+        session_key: str,
+        *,
+        account_login: str,
+        source_key: str,
+        display_url: str,
+        target_taxon_id: int,
+        config_json: str,
+    ) -> Dict[str, Any]:
+        """Create a session row, or refresh its descriptive fields, and return it."""
+        now = time.time()
+        conn = self._conn()
+        conn.execute(
+            "INSERT INTO visual_bulk_sessions(session_key, account_login, source_key, "
+            "display_url, target_taxon_id, config_json, created_at, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(session_key) DO UPDATE SET "
+            "display_url=excluded.display_url, config_json=excluded.config_json, "
+            "updated_at=excluded.updated_at",
+            (
+                str(session_key),
+                str(account_login),
+                str(source_key),
+                str(display_url),
+                int(target_taxon_id),
+                str(config_json),
+                now,
+                now,
+            ),
+        )
+        session = self.get_visual_bulk_session(session_key)
+        assert session is not None
+        return session
+
+    def update_visual_bulk_session(self, session_key: str, **values: Any) -> None:
+        unknown = set(values) - self._VISUAL_BULK_SESSION_COLUMNS
+        if unknown:
+            raise ValueError(f"Unknown visual bulk session columns: {sorted(unknown)}")
+        if not values:
+            return
+        columns = {**values, "updated_at": time.time()}
+        assignments = ", ".join(f"{key}=?" for key in columns)
+        self._conn().execute(
+            f"UPDATE visual_bulk_sessions SET {assignments} WHERE session_key=?",
+            (*columns.values(), str(session_key)),
+        )
+
+    def append_visual_bulk_page(
+        self,
+        session_key: str,
+        obs_ids: List[int],
+        *,
+        cursor: int,
+        exhausted: bool,
+        total_results: int,
+        excluded_delta: int = 0,
+    ) -> List[int]:
+        """Atomically append new observation IDs and advance the page cursor.
+
+        Returns the IDs actually appended (already-known IDs keep their original
+        grid position, so a re-fetched page can never move a thumbnail).
+        """
+        conn = self._conn()
+        now = time.time()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(position), -1) FROM visual_bulk_items "
+                "WHERE session_key=?",
+                (str(session_key),),
+            ).fetchone()
+            position = int(row[0]) + 1
+            appended: List[int] = []
+            for obs_id in obs_ids:
+                cursor_row = conn.execute(
+                    "INSERT OR IGNORE INTO visual_bulk_items(session_key, obs_id, "
+                    "position, updated_at) VALUES (?,?,?,?)",
+                    (str(session_key), int(obs_id), position, now),
+                )
+                if cursor_row.rowcount:
+                    appended.append(int(obs_id))
+                    position += 1
+            conn.execute(
+                "UPDATE visual_bulk_sessions SET cursor=?, exhausted=?, "
+                "total_results=?, excluded_count=excluded_count+?, updated_at=? "
+                "WHERE session_key=?",
+                (
+                    int(cursor),
+                    1 if exhausted else 0,
+                    int(total_results),
+                    int(excluded_delta),
+                    now,
+                    str(session_key),
+                ),
+            )
+            conn.execute("COMMIT")
+            return appended
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+    def get_visual_bulk_items(self, session_key: str) -> List[Dict[str, Any]]:
+        rows = (
+            self._conn()
+            .execute(
+                "SELECT * FROM visual_bulk_items WHERE session_key=? ORDER BY position",
+                (str(session_key),),
+            )
+            .fetchall()
+        )
+        return [dict(row) for row in rows]
+
+    def update_visual_bulk_item(
+        self, session_key: str, obs_id: int, **values: Any
+    ) -> None:
+        unknown = set(values) - self._VISUAL_BULK_ITEM_COLUMNS
+        if unknown:
+            raise ValueError(f"Unknown visual bulk item columns: {sorted(unknown)}")
+        if not values:
+            return
+        columns = {**values, "updated_at": time.time()}
+        assignments = ", ".join(f"{key}=?" for key in columns)
+        self._conn().execute(
+            f"UPDATE visual_bulk_items SET {assignments} "
+            "WHERE session_key=? AND obs_id=?",
+            (*columns.values(), str(session_key), int(obs_id)),
+        )
+
+    def delete_visual_bulk_session(self, session_key: str) -> None:
+        """Forget one review session (never touches Identify journal rows)."""
+        conn = self._conn()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                "DELETE FROM visual_bulk_items WHERE session_key=?", (str(session_key),)
+            )
+            conn.execute(
+                "DELETE FROM visual_bulk_sessions WHERE session_key=?",
+                (str(session_key),),
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
 
     def clear_all_caches(self) -> None:
         conn = self._conn()

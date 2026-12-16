@@ -190,6 +190,7 @@ def compact_observation_action_text(actions: list[IdentifyActionPresentation]) -
             "reviewed": "Reviewed change",
             "favorite": "Favorite change",
             "quality_metric": "Captive/Cultivated vote",
+            "withdraw_identification": "Withdrawal",
         }.get(action.action_type, "Action")
         if action.state == "confirmed":
             labels.append(f"{prefix} confirmed")
@@ -261,6 +262,12 @@ def _intended_summary(
 ) -> str:
     if action_type == "identification":
         return f"Identify as taxon #{taxon_id}" if taxon_id else "Identification"
+    if action_type == "withdraw_identification":
+        return (
+            f"Withdraw identification of taxon #{taxon_id}"
+            if taxon_id
+            else "Withdraw identification"
+        )
     if action_type == "comment":
         return "Comment"
     if action_type == "reviewed":

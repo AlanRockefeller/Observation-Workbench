@@ -1455,6 +1455,7 @@ class MainWindow(QMainWindow):
         self._disagree_options: dict = {}
         self._disagree_plan_stats = None
         self._identify_windows: set = set()
+        self._visual_bulk_windows: set = set()
         self._reconciliation_windows: set = set()
         self._pending_identify_actions_dialog = None
         self._identify_refresh_live_signals: set[_ConfirmedRefreshSignals] = set()
@@ -1880,6 +1881,13 @@ class MainWindow(QMainWindow):
         )
         act_bulk_disagree.triggered.connect(self._start_bulk_disagree_setup)
         action_menu.addAction(act_bulk_disagree)
+        act_visual_bulk = QAction("Visual bulk identify from URL…", self)
+        act_visual_bulk.setToolTip(
+            "Review a dense thumbnail grid and post one predefined identification "
+            "to each observation you click"
+        )
+        act_visual_bulk.triggered.connect(self._start_visual_bulk_id)
+        action_menu.addAction(act_visual_bulk)
         action_menu.addSeparator()
         act_dna_vote_review = QAction("Review DNA-contested identifications…", self)
         act_dna_vote_review.setToolTip(
@@ -2112,6 +2120,16 @@ class MainWindow(QMainWindow):
                 "Action → Bulk disagree to taxon from URL…",
                 "Needs sign-in",
                 self._start_bulk_disagree_setup,
+            ),
+            WelcomeFeature(
+                "Visual bulk identify",
+                "Fix a widespread misidentification fast: scan a dense grid of "
+                "thumbnails from any search and click each observation that should "
+                "get your predefined identification. Only clicked observations are "
+                "changed.",
+                "Action → Visual bulk identify from URL…",
+                "Needs sign-in",
+                self._start_visual_bulk_id,
             ),
             WelcomeFeature(
                 "Review DNA-contested identifications",
@@ -5491,6 +5509,74 @@ class MainWindow(QMainWindow):
         self._disagree_progress_title = "Bulk Disagree to Taxon from URL"
         self._start_bulk_disagree_plan(dlg.observation_query)
 
+    def _start_visual_bulk_id(self) -> None:
+        """Open the Visual Bulk Identify setup, then its maximized grid window."""
+        if not self._require_auth():
+            return
+        from observation_workbench.ui.visual_bulk_id_dialogs import (
+            VisualBulkSetupDialog,
+        )
+        from observation_workbench.ui.visual_bulk_id_window import (
+            VisualBulkIdWindow,
+        )
+
+        login = self._auth_state.login
+        dialog = VisualBulkSetupDialog(
+            self._client,
+            self._settings,
+            login=login,
+            prefill_url=self._bulk_disagree_current_url_prefill()
+            if not self._settings.visual_bulk_state.get("urls")
+            else "",
+            parent=self,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        window = VisualBulkIdWindow(
+            dialog.config(),
+            login=login,
+            settings=self._settings,
+            client=self._client,
+            db=self._db,
+            cache=self._disk_cache,
+            action_manager=self._identify_actions,
+            read_token_provider=self._current_identify_read_token,
+            open_viewer=self._open_visual_bulk_viewer,
+        )
+        self._visual_bulk_windows.add(window)
+        window.destroyed.connect(
+            lambda *_args, w=window: self._visual_bulk_windows.discard(w)
+        )
+        window.sign_in_requested.connect(
+            lambda: self._authenticate_to_inaturalist()
+        )
+        window.pending_actions_requested.connect(self._open_pending_identify_actions)
+        window.showMaximized()
+
+    def _open_visual_bulk_viewer(self, observation) -> None:
+        """Open one observation in the full Identify viewer (all photos, IDs,
+        comments, observation fields and metadata)."""
+        from observation_workbench.services.identify_session import (
+            IdentifyQueryPlan,
+            IdentifySession,
+            IdentifySessionItem,
+        )
+
+        plan = IdentifyQueryPlan(
+            params=(("id", str(observation.obs_id)),),
+            sources=("Visual bulk identify",),
+            session_limit=1,
+            prefetch_radius=0,
+            source_kind="single",
+            display_url=observation.url,
+        )
+        session = IdentifySession(
+            plan=plan,
+            items=[IdentifySessionItem(observation.obs_id, observation)],
+            total_results=1,
+        )
+        self._open_identify_window(session)
+
     def _start_propose_name_setup(self) -> None:
         if not self._require_auth():
             return
@@ -7114,6 +7200,11 @@ class MainWindow(QMainWindow):
             self._pending_identify_actions_dialog.close()
         for window in list(self._identify_windows):
             window.close()
+        for window in list(self._visual_bulk_windows):
+            try:
+                window.close_for_shutdown()
+            except RuntimeError:
+                pass
         from observation_workbench.ui.identify_window import (
             clear_pending_mycomap_vision_requests,
         )

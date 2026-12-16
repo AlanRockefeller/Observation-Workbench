@@ -26,6 +26,15 @@ from observation_workbench.api.client import (
     INatClient,
     UnsafeWriteOutcomeUnknown,
 )
+from observation_workbench.services.identification_actions import (
+    observation_from_detail_response,
+)
+from observation_workbench.services.identification_guard import (
+    GUARD_SKIP_PREFIX,
+    SKIP_OBSERVATION_MISMATCH,
+    IdentificationGuard,
+    evaluate_identification_guard,
+)
 from observation_workbench.storage.cache_db import (
     CacheDB,
     IdentifyEnqueueResult,
@@ -69,6 +78,9 @@ class ActionOutcome(str, Enum):
     WRITE_OUTCOME_UNKNOWN = "write_outcome_unknown"
     SUBMITTED_UNVERIFIED = "submitted_unverified"
     VERIFICATION_MISMATCH = "verification_mismatch"
+    # A journaled write-time guard no longer held after a fresh read, so the
+    # unsafe write was never attempted.  The row is cancelled, not failed.
+    PRECONDITION_SKIPPED = "precondition_skipped"
 
 
 class VerificationStatus(str, Enum):
@@ -394,12 +406,18 @@ class IdentifyActionManager(QObject):
         taxon_id: int,
         body: str = "",
         disagreement: bool | None = None,
+        guard: IdentificationGuard | None = None,
     ) -> IdentifyEnqueueResult:
         payload: dict[str, Any] = {"taxon_id": int(taxon_id), "body": body}
         # Only journal the disagreement flag when explicitly requested so a
         # normal ID keeps its existing deduplication identity and payload shape.
         if disagreement is not None:
             payload["disagreement"] = bool(disagreement)
+        # A guard is a durable write-time precondition: the worker re-reads
+        # the observation immediately before posting and skips the write when
+        # it no longer holds, even after a pause, resume, or restart.
+        if guard is not None:
+            payload["guard"] = guard.as_payload()
         action = self._new_action(
             account_login=account_login,
             observation_id=observation_id,
@@ -462,6 +480,38 @@ class IdentifyActionManager(QObject):
         return ExistingIdentification(
             action_id=action_id, state=state, disposition=disposition
         )
+
+    def queue_withdrawal(
+        self,
+        *,
+        account_login: str,
+        observation_id: int,
+        observation_uuid: str,
+        identification_uuid: str,
+        taxon_id: int,
+    ) -> IdentifyEnqueueResult:
+        """Journal withdrawal of one identification this account posted.
+
+        Withdrawing never restores an identification the account had before;
+        iNaturalist leaves earlier withdrawn identifications withdrawn.
+        """
+        identification = _normalise_uuid(identification_uuid)
+        if not identification:
+            raise ValueError("Withdrawal requires a valid identification UUID")
+        action = self._new_action(
+            account_login=account_login,
+            observation_id=observation_id,
+            observation_uuid=observation_uuid,
+            action_type="withdraw_identification",
+            payload={
+                "identification_uuid": identification,
+                "taxon_id": int(taxon_id),
+            },
+            desired_state=None,
+        )
+        result = self._db.enqueue_identification_or_comment(action)
+        self._emit_enqueue_changes(result)
+        return result
 
     def queue_comment(
         self,
@@ -827,6 +877,27 @@ class IdentifyActionManager(QObject):
     def resume(self) -> bool:
         """Compatibility wrapper for the explicit queued-batch operation."""
         return self.resume_queued_actions()
+
+    def revoke_dispatch(self, action_ids: Iterable[int]) -> tuple[int, ...]:
+        """Withdraw runtime dispatch permission from specific queued rows only.
+
+        Unlike :meth:`pause`, this leaves every other workflow's authorized
+        rows untouched.  It can only reduce permissions; an action already
+        ``submitting`` is unaffected and finishes normally.
+        """
+        revoked: list[int] = []
+        for raw_action_id in action_ids:
+            action_id = int(raw_action_id)
+            if action_id in self._dispatch_authorized_action_ids:
+                self._dispatch_authorized_action_ids.discard(action_id)
+                revoked.append(action_id)
+        if revoked and not self._dispatch_authorized_action_ids and not self._running:
+            self._finish_authorized_dispatch_batch()
+        return tuple(revoked)
+
+    def is_dispatch_authorized(self, action_id: int) -> bool:
+        """Whether a queued row currently holds runtime dispatch permission."""
+        return int(action_id) in self._dispatch_authorized_action_ids
 
     def pause(self, reason: str) -> None:
         self._dispatch_authorized_action_ids.clear()
@@ -1194,7 +1265,17 @@ class IdentifyActionManager(QObject):
             ),
         }
 
-        if result.outcome is ActionOutcome.PREFLIGHT_FAILED:
+        if result.outcome is ActionOutcome.PRECONDITION_SKIPPED:
+            # Nothing was written: the journaled guard rejected the write
+            # after a fresh read.  This is a deliberate skip, not a failure.
+            changed = self._db.transition_identify_action(
+                action_id,
+                ("submitting",),
+                "cancelled",
+                outcome_unknown=0,
+                **transition_values,
+            )
+        elif result.outcome is ActionOutcome.PREFLIGHT_FAILED:
             changed = self._db.transition_identify_action(
                 action_id,
                 ("submitting",),
@@ -1433,8 +1514,20 @@ class IdentifyActionManager(QObject):
                 verify_only=True,
             )
 
-        if str(action["action_type"]) == "identification" and action.get(
-            _RECHECK_BEFORE_WRITE
+        guarded = str(action["action_type"]) == "identification" and (
+            "guard" in _action_payload(action)
+        )
+        if guarded:
+            guard_result = self._guard_before_write(
+                action, token, identity, credential_fingerprint
+            )
+            if guard_result is not None:
+                return guard_result
+
+        if (
+            str(action["action_type"]) == "identification"
+            and not guarded
+            and action.get(_RECHECK_BEFORE_WRITE)
         ):
             # Refresh-before-post, only when this account/observation/taxon/
             # body was journaled before (e.g. a second keypress after an
@@ -1573,6 +1666,86 @@ class IdentifyActionManager(QObject):
             for row in rows
         )
 
+    def _guard_before_write(
+        self,
+        action: dict[str, Any],
+        token: str,
+        identity: AccountIdentity,
+        credential_fingerprint: str,
+    ) -> WorkerResult | None:
+        """Re-read the observation and evaluate a journaled guard.
+
+        Returns ``None`` when the write may proceed, or the terminal result
+        that prevents it.  The guard also covers the duplicate check: any
+        current identification of the target by this account skips the write.
+        """
+        action_id = int(action["local_action_id"])
+        payload = _action_payload(action)
+        guard = IdentificationGuard.from_payload(payload.get("guard"))
+        target_taxon = _as_positive_int(payload.get("taxon_id"))
+        if guard is None or not target_taxon:
+            return WorkerResult(
+                action_id,
+                ActionPhase.ACCOUNT_PREFLIGHT,
+                ActionOutcome.PREFLIGHT_FAILED,
+                exception=ValueError("invalid_guard"),
+                diagnostic="invalid_guard",
+                identity=identity,
+                credential_fingerprint=credential_fingerprint,
+            )
+        try:
+            observation = observation_from_detail_response(
+                self._client.get_observation_by_id(
+                    int(action["observation_id"]), api_token=token
+                )
+            )
+            if observation is None:
+                raise ValueError("guard_observation_missing")
+        except Exception as exc:
+            log.debug(
+                "Identify action %s guard read failed (%s)",
+                action_id,
+                type(exc).__name__,
+            )
+            return WorkerResult(
+                action_id,
+                ActionPhase.ACCOUNT_PREFLIGHT,
+                ActionOutcome.PREFLIGHT_FAILED,
+                exception=exc,
+                diagnostic="guard_read_failed",
+                identity=identity,
+                credential_fingerprint=credential_fingerprint,
+            )
+        if observation.obs_id != int(action["observation_id"]) or (
+            _normalise_uuid(observation.uuid)
+            and _normalise_uuid(observation.uuid)
+            != _normalise_uuid(action.get("observation_uuid"))
+        ):
+            reason = SKIP_OBSERVATION_MISMATCH
+        else:
+            raw_disagreement = payload.get("disagreement")
+            decision = evaluate_identification_guard(
+                observation,
+                guard,
+                login=identity.login,
+                target_taxon_id=target_taxon,
+                disagreement=(
+                    bool(raw_disagreement) if raw_disagreement is not None else None
+                ),
+            )
+            if decision.proceed:
+                return None
+            reason = decision.reason
+        log.debug("Identify action %s skipped by guard: %s", action_id, reason)
+        return WorkerResult(
+            action_id,
+            ActionPhase.ACCOUNT_PREFLIGHT,
+            ActionOutcome.PRECONDITION_SKIPPED,
+            diagnostic=f"{GUARD_SKIP_PREFIX}{reason}",
+            identity=identity,
+            credential_fingerprint=credential_fingerprint,
+        )
+
     def _existing_identification_before_write(
         self,
         action: dict[str, Any],
@@ -1636,6 +1809,13 @@ class IdentifyActionManager(QObject):
             return lambda: self._client.create_identification_v2(
                 token, observation_uuid, taxon_id, body, disagreement
             )
+        if kind == "withdraw_identification":
+            identification_uuid = _normalise_uuid(payload["identification_uuid"])
+            if not identification_uuid:
+                raise ValueError("invalid identification uuid")
+            return lambda: self._client.withdraw_identification_v2(
+                token, identification_uuid
+            )
         if kind == "comment":
             body = str(payload["body"])
             return lambda: self._client.create_comment_v2(token, observation_uuid, body)
@@ -1684,6 +1864,8 @@ class IdentifyActionManager(QObject):
                 return _verify_identification(
                     action, observation, identity, server_id, server_uuid
                 )
+            if kind == "withdraw_identification":
+                return _verify_withdrawal(action, observation, identity)
             if kind == "comment":
                 return _verify_comment(
                     action, observation, identity, server_id, server_uuid
@@ -1996,6 +2178,51 @@ def _match_identification_record(
             VerificationStatus.CONFIRMED, "identification_superseded"
         )
     return VerificationResult(VerificationStatus.CONFIRMED)
+
+
+def _verify_withdrawal(
+    action: dict[str, Any],
+    observation: dict[str, Any],
+    identity: AccountIdentity,
+) -> VerificationResult:
+    records, diagnostic, present = _records(observation, "identifications")
+    if records is None:
+        return VerificationResult(VerificationStatus.INSUFFICIENT_FIELDS, diagnostic)
+    if not present:
+        return VerificationResult(
+            VerificationStatus.INSUFFICIENT_FIELDS, "missing_identifications"
+        )
+    payload = _action_payload(action)
+    target_uuid = _normalise_uuid(payload.get("identification_uuid"))
+    if not target_uuid:
+        return VerificationResult(
+            VerificationStatus.INSUFFICIENT_FIELDS, "invalid_payload"
+        )
+    for record in records:
+        if _normalise_uuid(record.get("uuid")) != target_uuid:
+            continue
+        user, user_diagnostic = _record_user(record)
+        if user is None:
+            return VerificationResult(
+                VerificationStatus.INSUFFICIENT_FIELDS, user_diagnostic
+            )
+        if not _identity_matches(user, identity):
+            return VerificationResult(
+                VerificationStatus.MISMATCHED, "identification_user_mismatch"
+            )
+        if "current" not in record:
+            return VerificationResult(
+                VerificationStatus.INSUFFICIENT_FIELDS,
+                "missing_identification_current",
+            )
+        if record.get("current") is False:
+            return VerificationResult(VerificationStatus.CONFIRMED)
+        return VerificationResult(
+            VerificationStatus.MISMATCHED, "identification_still_current"
+        )
+    return VerificationResult(
+        VerificationStatus.NOT_FOUND, "withdrawn_identification_not_found"
+    )
 
 
 def _verify_comment(
@@ -2381,6 +2608,10 @@ def _journal_action_is_executable(action: dict[str, Any]) -> bool:
         if kind == "identification":
             return bool(_as_positive_int(payload.get("taxon_id"))) and isinstance(
                 payload.get("body", ""), str
+            )
+        if kind == "withdraw_identification":
+            return bool(_normalise_uuid(payload.get("identification_uuid"))) and bool(
+                _as_positive_int(payload.get("taxon_id"))
             )
         if kind == "comment":
             return isinstance(payload.get("body"), str) and bool(
