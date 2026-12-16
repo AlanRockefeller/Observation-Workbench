@@ -912,6 +912,17 @@ class IdentifyWindow(QMainWindow):
                 else "Unknown"
             )
             marker = ""
+        if (
+            hasattr(self, "_show_reviewed_checkbox")
+            and 0 <= self._observation_index < len(self._session.items)
+            and not self._is_index_visible(self._observation_index)
+        ):
+            # Shown only because nothing unreviewed remains (initial-index
+            # fallback, or the last unreviewed one was just reviewed).
+            marker += (
+                " · <i>already reviewed — no unreviewed observations left; "
+                "tick Show reviewed to browse</i>"
+            )
         self._header.setText(
             f"{html.escape(taxon)}{marker} · {_quality_grade_html(observation.quality_grade)} · "
             f"{self._observation_index + 1} / {len(self._session.items)} · #{observation.obs_id}"
@@ -1033,6 +1044,19 @@ class IdentifyWindow(QMainWindow):
                 break
             next_index = candidate
         if next_index == self._observation_index:
+            # Silent no-ops here look like broken arrow keys, so say why.
+            hidden = not self._show_reviewed_checkbox.isChecked() and any(
+                not self._is_index_visible(i)
+                for i in range(len(self._session.items))
+            )
+            direction = "next" if step > 0 else "previous"
+            message = f"No {direction} observation in this queue."
+            if hidden:
+                message = (
+                    f"No {direction} unreviewed observation. "
+                    "Tick “Show reviewed” to step through reviewed ones."
+                )
+            self.statusBar().showMessage(message, 5000)
             return
         self._observation_index = next_index
         self._photo_index = 0
@@ -1704,6 +1728,8 @@ class IdentifyWindow(QMainWindow):
 
     def _on_show_reviewed_toggled(self, checked: bool) -> None:
         self._update_reviewed_availability()
+        if self._session.items:
+            self._update_header()
         if (
             checked
             or not self._session.items
@@ -1766,6 +1792,8 @@ class IdentifyWindow(QMainWindow):
         if candidate is None:
             candidate = self._next_visible_index(self._observation_index, -1)
         if candidate is None:
+            # Everything is reviewed: keep the fallback view but say so.
+            self._update_header()
             return
         self._observation_index = candidate
         self._photo_index = 0

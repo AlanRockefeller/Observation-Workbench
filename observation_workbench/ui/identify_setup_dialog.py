@@ -826,16 +826,23 @@ class IdentifySetupDialog(QDialog):
         self._source_kind = query.source_kind
         self._display_url = query.display_url
         self._parsed_url_text = self._url_edit.text().strip()
-        self._parsed_params = tuple((str(k), str(v)) for k, v in query.params)
+        params = [(str(k), str(v)) for k, v in query.params]
+        sources = list(query.parameter_sources)
+        if len(sources) != len(params):
+            sources = ["URL"] * len(params)
+        if self._should_default_to_unreviewed(params):
+            # Like iNaturalist's Identify page: without an explicit `reviewed`
+            # filter, queue only observations this account hasn't reviewed.
+            # A visible row, so the user can delete it to include reviewed ones.
+            params.append(("reviewed", "false"))
+            sources.append("Identify default")
+        self._parsed_params = tuple(params)
         self._has_parsed_query = True
 
-        sources = list(query.parameter_sources)
-        if len(sources) != len(query.params):
-            sources = ["URL"] * len(query.params)
         self._table_updates = True
         try:
             self._table.setRowCount(0)
-            for (name, value), source in zip(query.params, sources):
+            for (name, value), source in zip(params, sources):
                 self._add_row(name, value, "", source)
         finally:
             self._table_updates = False
@@ -846,6 +853,16 @@ class IdentifySetupDialog(QDialog):
             self._start_row_resolution(row)
         self._refresh_summary()
         self._update_execute_enabled()
+
+    def _should_default_to_unreviewed(self, params: list[tuple[str, str]]) -> bool:
+        """Add `reviewed=false` only to a new, authenticated, filter-style query."""
+        if self._append_to_queue or not self._api_token:
+            return False
+        if any(key.strip().casefold() == "reviewed" for key, _ in params):
+            return False
+        id_list, _others = split_id_list(params)
+        # An explicit observation list means "these ones", reviewed or not.
+        return id_list is None
 
     def execute(self) -> None:
         if not self._is_open() or self._execution_active:

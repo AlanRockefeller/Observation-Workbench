@@ -51,6 +51,9 @@ ATTENTION = (
 HISTORY = ("confirmed", "cancelled", "tracking_cancelled")
 VERIFYABLE_STATES = ("submitted_unverified", "ambiguous")
 _CLOCK_TOLERANCE_SECONDS = 120.0
+# Worker-only flag (never journaled): re-read the observation before posting
+# an identification because an equivalent action was journaled before.
+_RECHECK_BEFORE_WRITE = "_recheck_before_write"
 
 
 class ActionPhase(str, Enum):
@@ -1126,9 +1129,12 @@ class IdentifyActionManager(QObject):
         self._running = True
         self._active_action_id = int(action["local_action_id"])
         self.running_changed.emit(True)
+        worker_action = dict(action)
+        if not verify_only:
+            worker_action[_RECHECK_BEFORE_WRITE] = self._has_journaled_sibling(action)
         worker = _ActionWorker(
             self,
-            dict(action),
+            worker_action,
             token,
             credential_fingerprint,
             cached_identity,
@@ -1427,6 +1433,47 @@ class IdentifyActionManager(QObject):
                 verify_only=True,
             )
 
+        if str(action["action_type"]) == "identification" and action.get(
+            _RECHECK_BEFORE_WRITE
+        ):
+            # Refresh-before-post, only when this account/observation/taxon/
+            # body was journaled before (e.g. a second keypress after an
+            # earlier action already landed).  Ordinary first-time IDs skip
+            # the extra rate-limited read so the queue stays fast.
+            satisfied = self._existing_identification_before_write(
+                action, token, identity
+            )
+            if isinstance(satisfied, BaseException):
+                return WorkerResult(
+                    action_id,
+                    ActionPhase.ACCOUNT_PREFLIGHT,
+                    ActionOutcome.PREFLIGHT_FAILED,
+                    exception=satisfied,
+                    diagnostic="duplicate_check_read_failed",
+                    identity=identity,
+                    credential_fingerprint=credential_fingerprint,
+                )
+            if satisfied is not None:
+                log.debug(
+                    "Identify action %s skipped: account already has a matching "
+                    "current identification",
+                    action_id,
+                )
+                return WorkerResult(
+                    action_id,
+                    ActionPhase.VERIFICATION_READ,
+                    ActionOutcome.CONFIRMED,
+                    server_object_id=str(satisfied.get("id") or ""),
+                    server_object_uuid=_normalise_uuid(satisfied.get("uuid")),
+                    verification=VerificationResult(
+                        VerificationStatus.CONFIRMED,
+                        "already_current_before_write",
+                    ),
+                    diagnostic="already_current_before_write",
+                    identity=identity,
+                    credential_fingerprint=credential_fingerprint,
+                )
+
         try:
             write = self._prepare_write(action, token)
         except Exception as exc:
@@ -1506,6 +1553,69 @@ class IdentifyActionManager(QObject):
             identity=identity,
             credential_fingerprint=credential_fingerprint,
         )
+
+    def _has_journaled_sibling(self, action: dict[str, Any]) -> bool:
+        """True when another journal row shares this action's dedup key."""
+        if str(action.get("action_type")) != "identification":
+            return False
+        try:
+            rows = self._db.get_identify_actions_for_observation(
+                int(action["observation_id"])
+            )
+        except Exception:
+            # Cannot rule out a duplicate locally; pay for the safe read.
+            return True
+        action_id = int(action["local_action_id"])
+        key = str(action.get("deduplication_key") or "")
+        return any(
+            int(row["local_action_id"]) != action_id
+            and str(row.get("deduplication_key") or "") == key
+            for row in rows
+        )
+
+    def _existing_identification_before_write(
+        self,
+        action: dict[str, Any],
+        token: str,
+        identity: AccountIdentity,
+    ) -> dict[str, Any] | BaseException | None:
+        """Return the account's matching current identification, if any.
+
+        A safe read immediately before the unsafe POST.  Returns the matching
+        record when the action is already satisfied, ``None`` when the write
+        is still needed, or the exception when the observation could not be
+        read reliably (the caller must then not write).
+        """
+        try:
+            raw = self._client.get_observation_v2(
+                str(action["observation_uuid"]), token
+            )
+            observation = _first_v2_resource(raw)
+            if not isinstance(observation, dict) or not _observation_matches_action(
+                observation, action
+            ):
+                return ValueError("observation_identity_missing_or_mismatched")
+            records, diagnostic, present = _records(observation, "identifications")
+            if records is None:
+                return ValueError(diagnostic)
+            if not present:
+                return ValueError("missing_identifications")
+            payload = _action_payload(action)
+            target_taxon = _as_positive_int(payload.get("taxon_id"))
+            if not target_taxon:
+                return ValueError("invalid_payload")
+            target_body = str(payload.get("body") or "")
+        except Exception as exc:
+            return exc
+        for record in records:
+            if record.get("current") is not True:
+                continue
+            match = _match_identification_record(
+                record, identity, target_taxon, target_body
+            )
+            if match.confirmed:
+                return record
+        return None
 
     def _prepare_write(
         self,
