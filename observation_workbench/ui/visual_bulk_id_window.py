@@ -92,6 +92,7 @@ from observation_workbench.services.identification_guard import (
     SKIP_RELATIONSHIP_CHANGED,
     SKIP_SOURCE_CHANGED,
     guard_skip_reason,
+    user_current_identifications,
 )
 from observation_workbench.storage.cache_db import CacheDB
 from observation_workbench.storage.settings import AppSettings
@@ -532,6 +533,12 @@ class VisualBulkIdWindow(QMainWindow):
         self._action_to_obs: dict[int, int] = {}
         self._undo_stack: list[int] = []
         self._hidden: set[int] = set()
+        # Restored tiles the session's exclusion option now hides (rows that
+        # carry a journal action from this grid always stay visible).
+        self._excluded_obs: set[int] = set()
+        # Tiles whose post-skip/withdrawal re-read failed: their snapshot is
+        # stale, so a click retries the read instead of identifying.
+        self._refresh_failed: set[int] = set()
         self._paused = False
         self._verify_queue: list[int] = []
         self._hover_row = -1
@@ -816,6 +823,14 @@ class VisualBulkIdWindow(QMainWindow):
                     continue
                 row.observation = by_id.get(obs_id)
                 row.unavailable = row.observation is None
+                if (
+                    self._config.exclude_identified
+                    and row.observation is not None
+                    and not row.action_id
+                    and not row.withdraw_action_id
+                    and user_current_identifications(row.observation, self._login)
+                ):
+                    self._excluded_obs.add(obs_id)
                 self._refresh_status(row, touch=False)
             self._model.touch_all()
             if self._restore_scroll_obs_id:
@@ -918,7 +933,7 @@ class VisualBulkIdWindow(QMainWindow):
         return "…"
 
     def is_hidden(self, obs_id: int) -> bool:
-        return obs_id in self._hidden
+        return obs_id in self._hidden or obs_id in self._excluded_obs
 
     def _schedule_visible_work(self, *_args) -> None:
         if not self._visible_timer.isActive():
@@ -935,7 +950,7 @@ class VisualBulkIdWindow(QMainWindow):
         for index in range(first, pf_last + 1):
             row = rows[index]
             obs = row.observation
-            if obs is None or not obs.photos or row.obs_id in self._hidden:
+            if obs is None or not obs.photos or self.is_hidden(row.obs_id):
                 continue
             photo = obs.photos[0]
             wanted.add((photo.photo_id, bucket))
@@ -1052,7 +1067,11 @@ class VisualBulkIdWindow(QMainWindow):
 
     def _on_tile_clicked(self, index: int, _modifiers) -> None:
         row = self._row_at(index)
-        if row is None or row.obs_id in self._hidden:
+        if row is None or self.is_hidden(row.obs_id):
+            return
+        if row.obs_id in self._refresh_failed:
+            self._message(f"Re-reading #{row.obs_id} before it can be identified…")
+            self._refresh_observation(row.obs_id)
             return
         if row.observation is None:
             self._message(f"#{row.obs_id} has not loaded yet.")
@@ -1160,8 +1179,10 @@ class VisualBulkIdWindow(QMainWindow):
             )
         ):
             # Same explicit selection, same intent: re-queue the known failure.
+            # Its journaled guard already carries any DNA consent.
             self._manager.retry_definite_failures((int(existing["local_action_id"]),))
             action_id = int(existing["local_action_id"])
+            row.dna_confirmed = False
         else:
             if existing is not None and existing.get("state") == "failed_retryable":
                 # The session was reopened with a different comment or
@@ -1174,6 +1195,7 @@ class VisualBulkIdWindow(QMainWindow):
             if not allowed:
                 row.local_state = f"{LOCAL_SKIP_PREFIX}{reason}"
                 row.selected = False
+                row.dna_confirmed = False
                 self._db.update_visual_bulk_item(
                     self._session_key, row.obs_id, local_state=row.local_state
                 )
@@ -1719,14 +1741,22 @@ class VisualBulkIdWindow(QMainWindow):
         row = self._model.row_for(obs_id)
         if row is None:
             return
-        if error or payload is None:
-            log.warning("Visual bulk refresh of one observation failed: %s", error)
+        fresh = next((obs for obs in (payload or []) if obs.obs_id == obs_id), None)
+        if error or fresh is None:
+            log.warning(
+                "Visual bulk refresh of one observation failed: %s",
+                error or "not returned",
+            )
+            # Keep the stale snapshot out of click checks until a re-read
+            # succeeds; clicking the tile retries the read.
+            self._refresh_failed.add(obs_id)
+            row.unavailable = True
+            self._refresh_status(row)
             return
-        for obs in payload:
-            if obs.obs_id == obs_id:
-                row.observation = obs
-                self._refresh_status(row)
-                return
+        self._refresh_failed.discard(obs_id)
+        row.observation = fresh
+        row.unavailable = False
+        self._refresh_status(row)
 
     def _account_ok(self) -> bool:
         auth = self._manager.current_authentication()
