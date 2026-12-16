@@ -55,6 +55,10 @@ class IdentificationGuard:
     require_source_match: bool = False
     skip_dna_barcode: bool = True
     skip_if_identified: bool = False
+    # The user answered Yes to the DNA warning for this one write.  Recorded
+    # so a journaled consent can be told apart from DNA protection being off;
+    # the worker's checks do not read it.
+    dna_consent: bool = False
 
     def as_payload(self) -> dict[str, Any]:
         return {
@@ -63,6 +67,7 @@ class IdentificationGuard:
             "require_source_match": bool(self.require_source_match),
             "skip_dna_barcode": bool(self.skip_dna_barcode),
             "skip_if_identified": bool(self.skip_if_identified),
+            "dna_consent": bool(self.dna_consent),
         }
 
     @classmethod
@@ -76,6 +81,7 @@ class IdentificationGuard:
                 require_source_match=bool(raw.get("require_source_match")),
                 skip_dna_barcode=bool(raw.get("skip_dna_barcode")),
                 skip_if_identified=bool(raw.get("skip_if_identified")),
+                dna_consent=bool(raw.get("dna_consent")),
             )
         except (TypeError, ValueError):
             return None

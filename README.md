@@ -315,7 +315,8 @@ from autocomplete (recent targets are one click away), and optionally enter or p
 a recent identification comment. Options:
 
 - **Exclude observations I have already identified** hides observations where you
-  have any current identification.
+  have any current identification. Tiles you identified from this grid keep their
+  place and status, so the grid's own history stays visible.
 - **DNA barcode protection** is on by default. Clicking an observation that has a
   DNA Barcode ITS field opens a warning asking whether you are sure (No is the
   default). Only a Yes identifies that one observation. In select mode the

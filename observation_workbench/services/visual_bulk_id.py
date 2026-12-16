@@ -107,6 +107,7 @@ class VisualBulkConfig:
             require_source_match=bool(self.require_source_match and has_source),
             skip_dna_barcode=bool(self.skip_dna_barcode) and not dna_confirmed,
             skip_if_identified=bool(self.exclude_identified),
+            dna_consent=bool(self.skip_dna_barcode) and dna_confirmed,
         )
 
     def as_json(self) -> str:
@@ -218,11 +219,16 @@ def action_matches_config(
         taxon_id = int(payload.get("taxon_id") or 0)
     except (TypeError, ValueError):
         return False
+    stored = IdentificationGuard.from_payload(payload.get("guard"))
+    if stored is None:
+        return False
+    # Consent journaled with this very action still counts: the tile's
+    # in-memory consent is consumed once the action is journaled.
+    consent = dna_confirmed or stored.dna_consent
     return (
         taxon_id == int(config.target_taxon_id)
         and str(payload.get("body") or "") == str(config.comment or "")
-        and payload.get("guard")
-        == config.guard(dna_confirmed=dna_confirmed).as_payload()
+        and stored == config.guard(dna_confirmed=consent)
     )
 
 

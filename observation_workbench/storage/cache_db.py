@@ -153,6 +153,9 @@ IDENTIFICATION_GUARD_KEYS = frozenset(
         "skip_if_identified",
     }
 )
+# Optional guard keys: informational for the caller (never read by the write
+# precondition), so rows journaled before a key existed remain valid.
+IDENTIFICATION_GUARD_OPTIONAL_KEYS = frozenset({"dna_consent"})
 # This gate supports only the "wild" Data Quality Assessment metric (the
 # Captive/Cultivated vote). Every quality_metric payload carries exactly one
 # of these three explicit operations; there is no boolean coercion here.
@@ -536,10 +539,17 @@ def _validate_identify_payload(action_type: str, payload: Any) -> None:
 
 def _validate_identification_guard(guard: Any) -> None:
     """Validate the closed shape of a journaled identification precondition."""
-    if not isinstance(guard, dict) or set(guard) != IDENTIFICATION_GUARD_KEYS:
+    if (
+        not isinstance(guard, dict)
+        or not IDENTIFICATION_GUARD_KEYS <= set(guard)
+        or set(guard) - IDENTIFICATION_GUARD_KEYS - IDENTIFICATION_GUARD_OPTIONAL_KEYS
+    ):
         raise ValueError(
             "Identification guard must contain exactly: "
             + ", ".join(sorted(IDENTIFICATION_GUARD_KEYS))
+            + " (optionally: "
+            + ", ".join(sorted(IDENTIFICATION_GUARD_OPTIONAL_KEYS))
+            + ")"
         )
     source_taxon_id = guard["source_taxon_id"]
     if (
@@ -550,7 +560,12 @@ def _validate_identification_guard(guard: Any) -> None:
         raise ValueError("Identification guard source_taxon_id must be an int >= 0")
     if not isinstance(guard["source_provisional_name"], str):
         raise ValueError("Identification guard source_provisional_name must be text")
-    for key in ("require_source_match", "skip_dna_barcode", "skip_if_identified"):
+    for key in (
+        "require_source_match",
+        "skip_dna_barcode",
+        "skip_if_identified",
+        *(k for k in IDENTIFICATION_GUARD_OPTIONAL_KEYS if k in guard),
+    ):
         if not isinstance(guard[key], bool):
             raise ValueError(f"Identification guard {key} must be a boolean")
 
