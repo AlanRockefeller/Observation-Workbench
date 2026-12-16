@@ -52,9 +52,22 @@ MODE_SELECT = "select"
 
 # Query parameters the stable loader owns.  Any value the pasted URL had for
 # these is replaced, because ordering by ID is what makes the cursor safe.
-_STABLE_OWNED_PARAMS = frozenset(
-    {"order_by", "order", "id_above", "id_below", "page", "per_page"}
-)
+# The URL's own ``id_above`` is not lost: it is folded into the cursor (see
+# :func:`url_id_lower_bound`).  ``id_below`` is kept as an upper bound.
+_STABLE_OWNED_PARAMS = frozenset({"order_by", "order", "id_above", "page", "per_page"})
+
+
+def url_id_lower_bound(params: Iterable[tuple[str, str]]) -> int:
+    """The pasted URL's ``id_above`` bound (0 when absent or invalid)."""
+    bound = 0
+    for key, value in params:
+        if str(key).strip().casefold() != "id_above":
+            continue
+        try:
+            bound = max(bound, int(str(value).strip()))
+        except (TypeError, ValueError):
+            continue
+    return bound
 
 
 # ---------------------------------------------------------------------------
@@ -209,8 +222,11 @@ def fetch_stable_page(
             exclude_identified=exclude_identified,
         )
     query = list(stable_query_params(resolved))
-    if cursor > 0:
-        query.append(("id_above", str(int(cursor))))
+    # The URL's own lower bound still applies before the first page and
+    # whenever it is above the paging cursor.
+    lower = max(int(cursor), url_id_lower_bound(resolved))
+    if lower > 0:
+        query.append(("id_above", str(lower)))
     raw = client.get_observations(query, page=1, per_page=per_page, api_token=api_token)
     observations, raw_ids = _parse_results(client, raw)
     total = int(raw.get("total_results") or 0)
