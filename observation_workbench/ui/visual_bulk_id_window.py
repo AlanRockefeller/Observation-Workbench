@@ -88,6 +88,8 @@ from observation_workbench.services.visual_bulk_id import (
 )
 from observation_workbench.services.identification_guard import (
     SKIP_DNA_BARCODE,
+    SKIP_RELATIONSHIP_CHANGED,
+    SKIP_SOURCE_CHANGED,
     guard_skip_reason,
 )
 from observation_workbench.storage.cache_db import CacheDB
@@ -103,6 +105,10 @@ log = logging.getLogger(__name__)
 _GAP = 2  # pixels between tiles
 _PREFETCH_SCREENS = 1.5
 _RESTORE_CHUNK = 400
+# Write-time guard skips that mean the grid's copy of the observation is stale.
+_REFRESH_ON_SKIP_REASONS = frozenset(
+    {SKIP_RELATIONSHIP_CHANGED, SKIP_SOURCE_CHANGED, SKIP_DNA_BARCODE}
+)
 
 STATUS_COLORS = {
     STATUS_SELECTED: QColor("#00e5ff"),
@@ -499,6 +505,7 @@ class VisualBulkIdWindow(QMainWindow):
         self._total_results = int(self._session.get("total_results") or 0)
         self._excluded = int(self._session.get("excluded_count") or 0)
         self._restore_queue: list[int] = []
+        self._refreshing: set[int] = set()
         self._restore_scroll_obs_id = int(self._session.get("scroll_obs_id") or 0)
         self._action_rows: dict[int, dict[str, Any]] = {}
         self._action_to_obs: dict[int, int] = {}
@@ -712,8 +719,10 @@ class VisualBulkIdWindow(QMainWindow):
             return
         token = self._read_token()
         if self._restore_queue:
+            # The chunk leaves the queue only once its request succeeds, so a
+            # failed restore is retried (banner "Try again") instead of
+            # leaving those tiles stuck on "Loading".
             chunk = self._restore_queue[:_RESTORE_CHUNK]
-            self._restore_queue = self._restore_queue[_RESTORE_CHUNK:]
             job = lambda ids=chunk, t=token: (
                 ids,
                 fetch_observations_by_ids(self._client, ids, api_token=t),
@@ -769,6 +778,8 @@ class VisualBulkIdWindow(QMainWindow):
         self._load_error = ""
         if kind == "restore":
             ids, observations = payload
+            done = set(ids)
+            self._restore_queue = [i for i in self._restore_queue if i not in done]
             by_id = {obs.obs_id: obs for obs in observations}
             for obs_id in ids:
                 row = self._model.row_for(obs_id)
@@ -1034,6 +1045,19 @@ class VisualBulkIdWindow(QMainWindow):
         if not self._account_ok():
             self._update_banner()
             self._message(f"Sign in as {self._login} to identify from this grid.")
+            return
+        withdrawal = self._action_rows.get(row.withdraw_action_id or -1)
+        if (
+            status == STATUS_FAILED
+            and withdrawal is not None
+            and withdrawal.get("state") in {"failed_retryable", "failed_terminal"}
+        ):
+            # A failed withdrawal is retried, never replaced by a new
+            # identification that would drop the tile's journal references.
+            self._retry_withdrawal(row, withdrawal)
+            return
+        if row.obs_id in self._refreshing:
+            self._message(f"#{row.obs_id} is being re-read; click again in a moment.")
             return
         if self._config.mode == MODE_SELECT and row.selected:
             row.selected = False
@@ -1403,6 +1427,25 @@ class VisualBulkIdWindow(QMainWindow):
         if answer == QMessageBox.StandardButton.Yes:
             self.pending_actions_requested.emit()
 
+    def _retry_withdrawal(self, row: _Row, withdrawal: dict[str, Any]) -> None:
+        withdraw_id = int(withdrawal["local_action_id"])
+        if withdrawal.get("state") == "failed_retryable":
+            requeued = list(self._manager.retry_definite_failures((withdraw_id,)))
+            self._reload_action(withdraw_id)
+            if requeued and not self._paused:
+                self._dispatch(requeued)
+            self._refresh_status(row)
+            self._message(f"#{row.obs_id}: withdrawal re-queued.")
+            return
+        identification = self._action_rows.get(row.action_id or -1)
+        if identification is None or identification.get("state") != "confirmed":
+            self._message(
+                f"#{row.obs_id}: the withdrawal failed; open Pending Identify "
+                "actions to review it."
+            )
+            return
+        self._offer_withdrawal(row, identification)
+
     def _offer_withdrawal(self, row: _Row, action: dict[str, Any]) -> None:
         identification_uuid = str(action.get("write_response_uuid") or "")
         if not identification_uuid:
@@ -1527,6 +1570,16 @@ class VisualBulkIdWindow(QMainWindow):
         if row is not None:
             self._refresh_status(row)
         state = str(action.get("state") or "")
+        if (
+            state == "cancelled"
+            and row is not None
+            and row.action_id == action_id
+            and guard_skip_reason(action.get("last_error_json"))
+            in _REFRESH_ON_SKIP_REASONS
+        ):
+            # The write-time guard saw a newer observation than the grid holds;
+            # re-read it so a second click is checked against current data.
+            self._refresh_observation(obs_id)
         if state == "failed_retryable" and "authentication" in str(
             action.get("last_error_json") or ""
         ):
@@ -1535,6 +1588,49 @@ class VisualBulkIdWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Account, banner, counters
     # ------------------------------------------------------------------
+
+    def _refresh_observation(self, obs_id: int) -> None:
+        if self._closed or obs_id in self._refreshing:
+            return
+        self._refreshing.add(obs_id)
+        token = self._read_token()
+        worker = _PageWorker(
+            self._generation,
+            "refresh",
+            lambda ids=[obs_id], t=token: fetch_observations_by_ids(
+                self._client, ids, api_token=t
+            ),
+        )
+        signals = worker.signals
+        self._live_signals.add(signals)
+        signals.finished.connect(
+            lambda _gen, _k, payload, s=signals, oid=obs_id: self._on_refreshed(
+                s, oid, payload
+            )
+        )
+        signals.failed.connect(
+            lambda _gen, _k, msg, s=signals, oid=obs_id: self._on_refreshed(
+                s, oid, None, msg
+            )
+        )
+        self._pool.start(worker)
+
+    def _on_refreshed(self, signals, obs_id: int, payload, error: str = "") -> None:
+        self._live_signals.discard(signals)
+        self._refreshing.discard(obs_id)
+        if self._closed:
+            return
+        row = self._model.row_for(obs_id)
+        if row is None:
+            return
+        if error or payload is None:
+            log.warning("Visual bulk refresh of one observation failed: %s", error)
+            return
+        for obs in payload:
+            if obs.obs_id == obs_id:
+                row.observation = obs
+                self._refresh_status(row)
+                return
 
     def _account_ok(self) -> bool:
         auth = self._manager.current_authentication()
