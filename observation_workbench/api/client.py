@@ -83,7 +83,7 @@ V2_OBSERVATION_VERIFICATION_FIELDS = (
     "faves:(user:(id:!t,login:!t)),"
     "identifications:(id:!t,uuid:!t,"
     "user:(id:!t,login:!t),taxon_id:!t,taxon:(id:!t),"
-    "body:!t,current:!t,created_at:!t),"
+    "body:!t,current:!t,disagreement:!t,created_at:!t),"
     "comments:(id:!t,uuid:!t,"
     "user:(id:!t,login:!t),body:!t,created_at:!t,hidden:!t),"
     "quality_metrics:(id:!t,metric:!t,agree:!t,"
@@ -1340,6 +1340,25 @@ class INatClient:
             payload["identification"]["disagreement"] = bool(disagreement)
         return self._request_v2_auth(
             "POST", "/identifications", api_token, json=payload
+        )
+
+    def withdraw_identification_v2(
+        self,
+        api_token: str,
+        identification_uuid: str,
+    ) -> V2Response:
+        """Withdraw one of the account's identifications (``current=false``).
+
+        API v2's DELETE removes an identification completely; withdrawing is
+        the documented update of ``current`` to ``false``, which keeps the
+        record (and its comment) visible as withdrawn, like the website does.
+        """
+        payload: Dict[str, Any] = {
+            "identification": {"current": False},
+            "fields": {"id": True, "uuid": True},
+        }
+        return self._request_v2_auth(
+            "PUT", f"/identifications/{identification_uuid}", api_token, json=payload
         )
 
     def create_comment_v2(

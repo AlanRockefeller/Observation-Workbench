@@ -485,9 +485,11 @@ class _TargetTaxonAutocomplete:
         sigs = worker.signals
         self._live_signals.add(sigs)
         sigs.results.connect(
-            lambda items, s=sigs: (
+            lambda items, s=sigs, g=gen: (
                 self._live_signals.discard(s),
-                self._on_target_results(items),
+                # Results that arrive after a newer request or an explicit
+                # selection (which bumps the generation) are stale.
+                self._on_target_results(items) if g == self._target_gen else None,
             )
         )
         sigs.error.connect(lambda _msg, s=sigs: self._live_signals.discard(s))

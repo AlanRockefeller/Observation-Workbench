@@ -36,8 +36,8 @@ Linux x64, published to the GitHub Release for that tag by
 and run `ObservationWorkbench` (`ObservationWorkbench.app` on macOS). No Python
 installation is needed for those builds.
 
-Maintainers cut a release with `./build-release.sh`, which lints with ruff and then
-creates and pushes the `v*` tag that triggers the build.
+Maintainers cut a release with `./build-release.sh`, which creates and pushes the
+`v*` tag that triggers the build.
 
 ### From source
 
@@ -301,6 +301,98 @@ The workflow posts a coarser ancestor target as an explicit disagreement, so an 
 After planning, the preview dialog includes **Browse photos...** for fast visual triage. The browser shows large photos for the planned observations, lets you skip candidates for the current run, permanently skip candidates for future bulk disagree runs, or immediately post an alternate ID with its own comment. Alternate IDs are refreshed before posting, can optionally be posted as explicit disagreements, and remove that observation from the planned bulk disagreement run after a successful post. Dry runs disable alternate-ID posting.
 
 The workflow also skips observations where you already have a current ID at the selected target taxon, so running the same disagreement workflow again will not add duplicate genus disagreements. The DQA checkbox can also vote "ID is already as good as it can be." That vote is only attempted after the identification post succeeds and a refresh shows the community taxon now matches the selected target taxon, falling back to the current observation taxon only when no community taxon exists. If the observation stays at species level while the target is genus, the ID is counted separately and the DQA vote is skipped. If your existing "ID is already as good as it can be" vote is visible in the refreshed observation details, the workflow will not post it again. Dry runs never post identifications or DQA votes.
+
+### Visual Bulk Identify
+
+Use **Action -> Visual bulk identify from URL...** (or the **Visual bulk identify**
+card on the start page) to correct a widespread misidentification by eye. For
+example, paste the URL for observations of *Dictyonema* (`taxon_id=128050`), choose
+*Coenogonium* (132205) as the identification, and click every thumbnail that is
+really *Coenogonium*.
+
+**Setup.** Paste an iNaturalist observations or Identify URL, pick the target taxon
+from autocomplete (recent targets are one click away), and optionally enter or pick
+a recent identification comment. Options:
+
+- **Exclude observations I have already identified** hides observations where you
+  have any current identification. Tiles you identified from this grid keep their
+  place and status, so the grid's own history stays visible.
+- **DNA barcode protection** is on by default. Clicking an observation that has a
+  DNA Barcode ITS field opens a warning asking whether you are sure (No is the
+  default). Only a Yes identifies that one observation. In select mode the
+  question comes when you select the tile.
+- **Skip if the taxon no longer matches the URL's taxon** is on by default when the
+  URL has a single `taxon_id` or a Provisional Species Name filter.
+- **Clicking a thumbnail** either posts immediately or only selects, so you can
+  review a selection and press **Submit selected** (Ctrl+Enter).
+
+URLs, targets, comments and options are remembered.
+
+**The grid.** A maximized window shows a dense, scrollable grid. Thumbnails keep
+the photo's aspect ratio inside each cell, and the cells stretch to fill the window
+width. Drag **Size** (100-500 px, Ctrl+= / Ctrl+-) to change the cell size.
+Thumbnails load in the background from the shared image cache. Only the visible
+part of the grid, plus a little ahead, is fetched, and decoded thumbnails are
+memory-bounded, so sessions with thousands of observations stay responsive.
+Further pages load as you scroll.
+
+- **Left-click** queues the identification and comment for that one observation,
+  with no confirmation dialog. Only observations you click are ever identified.
+- **Right-click** opens the observation in the full Identify viewer, with every
+  photo, identification, comment, observation field and metadata.
+- **Middle-click** opens the observation on iNaturalist.
+- **Hover** shows taxon, community taxon, observer, date, place, current IDs, the
+  DNA flag and the status.
+
+Status is shown by border colour and a corner icon. **Amber …** is queued, a
+**dashed orange Ⅱ** is queued but paused, **blue ↑** is posting, **green ✓** is
+posted and verified, **grey ⦸** is skipped (the hover says why), **red ✗** is
+failed, **purple ?** means the outcome is unknown, and **↶** means withdrawn.
+Tiles never move. **Hide completed** blanks out the tiles that are finished at
+that moment, without rearranging the grid; toggle it again to refresh. The
+toolbar shows how many observations are loaded, posted, pending, skipped and
+failed, plus the shared journal queue length.
+
+**Controls.**
+
+- **Pause / Resume** stops or restarts posting from this grid. The post already in
+  flight finishes, and clicks made while paused wait for Resume.
+- **Undo** (Ctrl+Z) reverses the most recent click. A queued identification is
+  cancelled. A posted one can be withdrawn after you confirm. Withdrawing does not
+  restore an earlier identification of yours.
+- **Retry failed** re-queues definite failures.
+- **Verify uncertain** re-reads iNaturalist for writes whose outcome is unknown.
+  Those are never re-posted automatically.
+- **Cancel pending** cancels everything that has not been posted.
+
+**Write safety.** Every identification goes through the same durable Identify
+action journal and manager as the Identify window. That means it gets the
+journal-before-send step, the account preflight, one write at a time through the
+rate-limited client, verification after posting, ambiguous-write handling, and an
+entry in **Pending Identify actions**. Each identification also carries a
+write-time guard in its journal row. Immediately before posting, the observation
+is re-read, and the write is skipped (shown as ⦸, never retried) when any of these
+is true:
+
+- you already have a current identification of the target;
+- it gained a DNA Barcode ITS field after you clicked it (click it again to see
+  the warning and confirm);
+- its taxon no longer matches the URL's source taxon;
+- the observation moved so that the identification type would change.
+
+The type is a normal conflicting identification when the target is not an ancestor
+of the observation's taxon, and an explicit disagreement when it is. The guard is
+checked again after a pause, a resume or a restart. The grid posts only as the
+account that opened it. Signing in as someone else, or an expired sign-in, blocks
+clicks and offers to sign in again.
+
+**Stable paging and resuming.** Observations are paged in ascending ID order with
+an `id_above` cursor instead of page numbers. Observations that leave the URL's
+results because you just identified them therefore cannot cause others to be
+skipped. Grid order, the paging cursor, each tile's journal action, skips and the
+scroll position are saved per account, URL and target taxon. Reopening the same
+combination after a restart restores the grid. Identifications that were still
+queued come back paused until you press **Resume**.
 
 ### Apply Autovalidated Identifications
 
