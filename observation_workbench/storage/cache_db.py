@@ -77,6 +77,12 @@ CREATE TABLE IF NOT EXISTS bulk_disagree_skip (
     reason      TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS vision_reviewed (
+    login TEXT NOT NULL,
+    observation_id INTEGER NOT NULL,
+    PRIMARY KEY (login, observation_id)
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS visual_bulk_sessions (
     session_key     TEXT PRIMARY KEY,
     account_login   TEXT NOT NULL,
@@ -1695,6 +1701,28 @@ class CacheDB:
     _VISUAL_BULK_ITEM_COLUMNS = frozenset(
         {"action_id", "withdraw_action_id", "local_state", "note"}
     )
+
+    def vision_reviewed_ids(self, login: str, ids: Iterable[int]) -> set[int]:
+        """Look up one API page at a time, bounded by the API page size."""
+        values = tuple(ids)
+        if not values:
+            return set()
+        placeholders = ",".join("?" for _ in values)
+        rows = self._conn().execute(
+            f"SELECT observation_id FROM vision_reviewed WHERE login=? AND observation_id IN ({placeholders})",
+            (login.casefold(), *values),
+        )
+        return {row[0] for row in rows}
+
+    def mark_vision_reviewed(self, login: str, ids: Iterable[int]) -> None:
+        values = tuple(ids)
+        if not values:
+            return
+        pairs = ",".join("(?,?)" for _ in values)
+        self._conn().execute(
+            f"INSERT OR IGNORE INTO vision_reviewed (login, observation_id) VALUES {pairs}",
+            [value for oid in values for value in (login.casefold(), oid)],
+        )
 
     def get_visual_bulk_session(self, session_key: str) -> Optional[Dict[str, Any]]:
         row = (

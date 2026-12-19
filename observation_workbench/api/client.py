@@ -1517,6 +1517,22 @@ class INatClient:
                 return None
         return None
 
+    def get_identification_history(
+        self, login: str, taxon_id: int, *, newest: bool, cursor: int, per_page: int
+    ) -> Dict:
+        """Page by identification ID, including earlier IDs since withdrawn."""
+        params = {
+            "user_login": login,
+            "taxon_id": taxon_id,
+            "current": "any",
+            "order_by": "id",
+            "order": "desc" if newest else "asc",
+            "per_page": per_page,
+        }
+        if cursor > 0:
+            params["id_below" if newest else "id_above"] = cursor
+        return self._get("/identifications", params)
+
     def get_identifications(
         self,
         user_login: str,
