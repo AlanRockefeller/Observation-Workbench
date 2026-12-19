@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import html
-import re
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal
@@ -16,6 +15,10 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from observation_workbench.services.vision_bulk_id import (
+    gate_block_message as _gate_block_message,
+    strip_internal_suffix as _strip_internal_suffix,
+)
 from observation_workbench.services.vision_taxonomy import (
     VisionTaxonCandidate,
     candidates_from_vision_result,
@@ -270,31 +273,6 @@ def _top_name_action(result: dict[str, Any]) -> tuple[str, str]:
     if confidence:
         comment += f" ({confidence} sure)"
     return name, comment
-
-
-def _gate_block_message(result: dict[str, Any]) -> str:
-    """Explain why a present fungus gate blocks applying a suggested name."""
-    gate = result.get("gate")
-    if not isinstance(gate, dict):
-        return ""
-    verdict = str(gate.get("verdict") or "").strip().casefold()
-    if verdict == "fungus":
-        return ""
-    return str(gate.get("message") or "").strip() or (
-        "Vision could not confirm that these photos show a fungus."
-    )
-
-
-def _strip_internal_suffix(name: str) -> str:
-    """Drop MycoMap-internal group labels (``-ca02``) and infraspecific ranks."""
-    name = re.sub(r"-[a-z]{2}\d{2}$", "", name, flags=re.IGNORECASE)
-    # Lookup is by species name; omit infraspecific ranks (var., subsp., f.).
-    return re.sub(
-        r"\s+(?:var|subvar|subsp|ssp|f|fo|forma)\.?\s+\S.*$",
-        "",
-        name,
-        flags=re.IGNORECASE,
-    )
 
 
 def _percent(value: object) -> str:

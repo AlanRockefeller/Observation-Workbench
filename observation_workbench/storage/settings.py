@@ -380,6 +380,59 @@ class AppSettings:
         state[key] = items[: self.VISUAL_BULK_HISTORY_MAX]
         self.visual_bulk_state = state
 
+    @property
+    def vision_bulk_state(self) -> dict:
+        """Setup history, options and resume positions for MycoMap Vision
+        Bulk Identify (JSON object).
+
+        Keys: ``urls`` (list[str]), ``source`` ("mine" or "url"), ``order``,
+        ``batch_size``, ``card_size`` (ints), ``skip_dna_barcode``,
+        ``exclude_identified`` (bools), ``prefetch_count`` (int) and ``progress``
+        ({key: {cursor, batch}}).  Malformed values are ignored by readers.
+        """
+        raw = self._s.value("vision_bulk/state", "", type=str)
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except (TypeError, ValueError):
+            parsed = {}
+        return parsed if isinstance(parsed, dict) else {}
+
+    @vision_bulk_state.setter
+    def vision_bulk_state(self, value: dict) -> None:
+        self._s.setValue(
+            "vision_bulk/state", json.dumps(value if isinstance(value, dict) else {})
+        )
+
+    def update_vision_bulk_state(self, **changes) -> dict:
+        state = self.vision_bulk_state
+        state.update(changes)
+        self.vision_bulk_state = state
+        return state
+
+    def remember_vision_bulk_url(self, url: str) -> None:
+        state = self.vision_bulk_state
+        existing = state.get("urls")
+        items = [u for u in (existing if isinstance(existing, list) else []) if u != url]
+        state["urls"] = ([url] + items)[: self.VISUAL_BULK_HISTORY_MAX]
+        self.vision_bulk_state = state
+
+    def vision_bulk_progress(self, key: str) -> dict:
+        progress = self.vision_bulk_state.get("progress")
+        entry = progress.get(key) if isinstance(progress, dict) else None
+        return entry if isinstance(entry, dict) else {}
+
+    def set_vision_bulk_progress(self, key: str, cursor: int, batch: int) -> None:
+        state = self.vision_bulk_state
+        progress = state.get("progress")
+        progress = progress if isinstance(progress, dict) else {}
+        progress.pop(key, None)
+        progress[key] = {"cursor": int(cursor), "batch": int(batch)}
+        # Keep the most recently used positions only.
+        while len(progress) > 40:
+            progress.pop(next(iter(progress)))
+        state["progress"] = progress
+        self.vision_bulk_state = state
+
     # ------------------------------------------------------------------
     # Bulk disagree setup defaults
     # ------------------------------------------------------------------

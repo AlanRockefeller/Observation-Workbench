@@ -302,6 +302,41 @@ After planning, the preview dialog includes **Browse photos...** for fast visual
 
 The workflow also skips observations where you already have a current ID at the selected target taxon, so running the same disagreement workflow again will not add duplicate genus disagreements. The DQA checkbox can also vote "ID is already as good as it can be." That vote is only attempted after the identification post succeeds and a refresh shows the community taxon now matches the selected target taxon, falling back to the current observation taxon only when no community taxon exists. If the observation stays at species level while the target is genus, the ID is counted separately and the DQA vote is skipped. If your existing "ID is already as good as it can be" vote is visible in the refreshed observation details, the workflow will not post it again. Dry runs never post identifications or DQA votes.
 
+### MycoMap Vision Bulk Identify
+
+Choose **Action → MycoMap Vision Bulk Identify** after signing in and adding
+your token under **Settings → MycoMap Vision**. Revisit fungi you have
+identified or paste an iNaturalist observations or Identify URL. Your fungal
+identification history starts with your earliest IDs, including withdrawn
+ones. URL searches start with the newest observations. Each search and
+direction has its own resume position. Uncheck **Continue where I left off**
+to start at the beginning again while still skipping reviewed observations.
+For a newest-first search, this lets you pick up new arrivals. Choose
+**Auto (20–30)** or a batch size from 8 to 60. Matching IDs are hidden,
+so the number of visible cards can be smaller.
+
+Vision ranks each batch by confidence. It hides an observation if your current
+ID matches or falls within Vision’s main answer or top species. For example,
+a current ID of *Boletus edulis grandedulis* is hidden when Vision suggests
+*Boletus edulis*. The local iNaturalist taxonomy links older names to a single current
+taxon when available. Ambiguous splits stay visible for review.
+Several historical IDs can refer to one observation, which gets one card.
+Click a photo to inspect the observation in Identify. **Clicking a suggested
+name queues that identification without a comment.** The app checks for an
+exact fungal taxon match and refreshes the observation before posting.
+Use **Pending actions** to review queued or failed submissions.
+
+**Next batch** and **Finish** remember the batch for your account across
+searches on this computer, leaving failed Vision lookups eligible for another
+pass. **Skip batch** remembers the whole batch, including unfinished lookups.
+Closing the window preserves unfinished work for later. Hidden matches and
+confirmed identifications are remembered automatically.
+
+The upper-right **Prefetch** control sets how many batches to analyze ahead
+(default 1, maximum 10). Set it to 0 to turn it off. Background requests
+use your Vision allowance even if you stop early. Prefetching alone never
+marks an observation reviewed or posts an ID.
+
 ### Visual Bulk Identify
 
 Use **Action -> Visual bulk identify from URL...** (or the **Visual bulk identify**

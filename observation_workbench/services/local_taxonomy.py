@@ -96,7 +96,9 @@ class TaxonIndex:
     def __init__(self, rows: list[tuple]) -> None:
         # rows: (id, name, rank, rank_level, is_active, common, obs_count, synonym_ids)
         self._taxa: dict[int, tuple[str, str, str, int, float]] = {}
-        inactive: list[tuple[str, str]] = []
+        inactive: list[tuple[int, str, str]] = []
+        self._successors: dict[int, int] = {}
+        self._aliases: dict[str, int | None] = {}
         for (
             taxon_id,
             name,
@@ -116,7 +118,7 @@ class TaxonIndex:
                     float(rank_level or 0),
                 )
             elif synonym_ids:
-                inactive.append((name, synonym_ids))
+                inactive.append((int(taxon_id), name, synonym_ids))
 
         # term: (words, taxon_id, matched_name, kind) kind 0=name 1=synonym 2=common
         terms: list[tuple[tuple[str, ...], int, str, int]] = []
@@ -124,16 +126,29 @@ class TaxonIndex:
             terms.append((_words(name), taxon_id, "", 0))
             if common:
                 terms.append((_words(common), taxon_id, "", 2))
-        for name, synonym_ids in inactive:
+        for old_id, name, synonym_ids in inactive:
+            key = name.casefold()
             targets = [s for s in str(synonym_ids).split(",") if s.strip()]
             # A split has several successors; guessing one would be wrong.
-            if len(targets) != 1:
+            if len(targets) != 1 or not targets[0].isdigit():
+                self._aliases[key] = None
                 continue
             target = int(targets[0])
             target_entry = self._taxa.get(target)
-            if target_entry is None or target_entry[0] == name:
+            if target_entry is None:
+                self._aliases[key] = None
+                continue
+            self._successors[old_id] = target
+            if self._aliases.setdefault(key, target) != target:
+                self._aliases[key] = None
+            if target_entry[0] == name:
                 continue
             terms.append((_words(name), target, name, 1))
+        # An old name may have been reused for a different active taxon.
+        for taxon_id, entry in self._taxa.items():
+            key = entry[0].casefold()
+            if key in self._aliases and self._aliases[key] != taxon_id:
+                self._aliases[key] = None
         self._terms = terms
         word_refs = sorted(
             (word, term_index)
@@ -148,6 +163,15 @@ class TaxonIndex:
 
     def contains(self, taxon_id: int) -> bool:
         return int(taxon_id) in self._taxa
+
+    def matches_scientific_name(self, taxon_id: int, name: str) -> bool:
+        """Compare a known ID with an exact current or unambiguous former name."""
+        current_id = self._successors.get(taxon_id, taxon_id)
+        entry = self._taxa.get(current_id)
+        if not entry:
+            return False
+        key = name.strip().casefold()
+        return entry[0].casefold() == key or self._aliases.get(key) == current_id
 
     def search(self, query: str, limit: int = 7) -> list[LocalTaxonMatch]:
         tokens = _words(query)
@@ -197,6 +221,9 @@ class TaxonIndex:
         if taxon_id in self._taxa:
             return
         self._taxa[taxon_id] = (name, common, rank, 0, 0.0)
+        key = name.casefold()
+        if key in self._aliases and self._aliases[key] != taxon_id:
+            self._aliases[key] = None
         for words, kind in ((_words(name), 0), (_words(common), 2)):
             if not words:
                 continue
@@ -552,6 +579,11 @@ class LocalTaxonomy(QObject):
         if self._index is None:
             return []
         return self._index.search(query, limit)
+
+    def matches_scientific_name(self, taxon_id: int, name: str) -> bool:
+        return self._index is not None and self._index.matches_scientific_name(
+            taxon_id, name
+        )
 
     def contains(self, taxon_id: int) -> bool:
         return self._index is not None and self._index.contains(taxon_id)
