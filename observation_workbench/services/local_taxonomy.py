@@ -117,8 +117,8 @@ class TaxonIndex:
                     int(obs_count or 0),
                     float(rank_level or 0),
                 )
-            elif synonym_ids:
-                inactive.append((int(taxon_id), name, synonym_ids))
+            else:
+                inactive.append((int(taxon_id), name, synonym_ids or ""))
 
         # term: (words, taxon_id, matched_name, kind) kind 0=name 1=synonym 2=common
         terms: list[tuple[tuple[str, ...], int, str, int]] = []

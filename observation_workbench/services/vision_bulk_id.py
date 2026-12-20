@@ -471,23 +471,20 @@ def resolve_name_online(
     client: INatClient, name: str, local_ids: tuple[int, ...] = ()
 ) -> tuple[ResolvedTaxon, ...]:
     """Return exact fungal names. The UI confirms any difference in rank."""
-    raw = client.get_taxa_autocomplete(name, per_page=10)
-    found = _exact_fungal_taxa(raw, name)
-    if not local_ids or len(raw.get("results") or []) >= 10:
-        # A truncated autocomplete response cannot establish uniqueness.
-        cursor = 0
-        while len(found) < 2:
-            candidates = client.get_active_fungal_names(name, id_above=cursor)
-            records = candidates.get("results") or []
-            found.update(_exact_fungal_taxa(candidates, name))
-            if len(records) >= int(candidates.get("total_results") or 0):
-                break
-            ids = [int(record["id"]) for record in records]
-            if not ids or min(ids) <= cursor or ids != sorted(ids):
-                raise ValueError("Incomplete taxon search")
-            cursor = ids[-1]
-    # Autocomplete is a limited list. Verify missing local candidates against
-    # live iNat data before using them, including any potential homonyms.
+    # Autocomplete can omit exact homonyms. Search active fungi directly.
+    found: dict[int, ResolvedTaxon] = {}
+    cursor = 0
+    while len(found) < 2:
+        candidates = client.get_active_fungal_names(name, id_above=cursor)
+        records = candidates["results"]
+        found.update(_exact_fungal_taxa(candidates, name))
+        if len(records) >= int(candidates["total_results"]):
+            break
+        ids = [int(record["id"]) for record in records]
+        if not ids or min(ids) <= cursor or ids != sorted(ids):
+            raise ValueError("Incomplete taxon search")
+        cursor = ids[-1]
+    # Verify additional locally indexed candidates against live iNat data.
     missing = [tid for tid in local_ids if tid not in found]
     if missing:
         found.update(_exact_fungal_taxa(client.get_taxa_by_ids(missing), name))

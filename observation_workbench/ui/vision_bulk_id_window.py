@@ -404,6 +404,7 @@ class VisionBulkWindow(QMainWindow):
         self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         layout.addWidget(self.scroll)
         manager.action_changed.connect(self._action)
+        manager.action_confirmed.connect(self._confirmed)
         manager.authentication_context_changed.connect(self._check_account)
         QTimer.singleShot(0, self._start)
 
@@ -847,16 +848,23 @@ class VisionBulkWindow(QMainWindow):
         if rejections:
             self._state(oid, rejections[0].reason, True)
 
+    def _confirmed(self, oid, _uuid):
+        # Pending actions can confirm a linked retry with a different action ID.
+        if self.closed or oid not in self.revisit:
+            return
+        if oid not in self.db.vision_reviewed_ids(self.login, [oid]):
+            return
+        self.revisit.discard(oid)
+        if self.retry_positions.pop(oid, None) is not None:
+            self._save_position(*self.position)
+        self._state(oid, "Confirmed", True)
+
     def _action(self, action):
         entry = self.actions.get(action.get("local_action_id"))
         if not entry:
             return
         oid, name = entry
         state = action["state"]
-        if state == "confirmed":
-            self.revisit.discard(oid)
-            if self.retry_positions.pop(oid, None) is not None:
-                self._save_position(*self.position)
         reason = guard_skip_reason(action.get("last_error_json"))
         if reason == SKIP_RELATIONSHIP_CHANGED:
             self.invalidated_at[oid] = monotonic()
