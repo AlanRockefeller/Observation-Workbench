@@ -183,6 +183,7 @@ class VisionBulkSetupDialog(QDialog):
         self._url_combo.lineEdit().textEdited.connect(
             lambda _t: self._url_radio.setChecked(True)
         )
+        self._exclude_cb.toggled.connect(self._refresh)
         self._mine_radio.toggled.connect(self._select_source)
         self._order_combo.currentIndexChanged.connect(self._order_changed)
         self._refresh()
@@ -256,16 +257,17 @@ class VisionBulkSetupDialog(QDialog):
             problems.append(problem)
         self._validation.setText(" ".join(problems))
         self._start_btn.setEnabled(not problems)
+        exclude = self._source() == SOURCE_URL and self._exclude_cb.isChecked()
         progress = (
             self._settings.vision_bulk_progress(
-                progress_key(self._login, query.source_key, self._order())
+                progress_key(self._login, query.source_key, self._order(), exclude)
             )
             if query is not None
             else {}
         )
         batch = int(progress.get("batch") or 0) if progress else 0
-        if getattr(self, "_resume_key", None) != (query, self._order()):
-            self._resume_key = (query, self._order())
+        if getattr(self, "_resume_key", None) != (query, self._order(), exclude):
+            self._resume_key = (query, self._order(), exclude)
             self._resume_cb.setChecked(batch > 1)
         self._resume_cb.setEnabled(batch > 1)
         self._resume_cb.setText(
@@ -281,7 +283,12 @@ class VisionBulkSetupDialog(QDialog):
         start_cursor, start_batch = 0, 1
         if self._resume_cb.isEnabled() and self._resume_cb.isChecked():
             progress = self._settings.vision_bulk_progress(
-                progress_key(self._login, query.source_key, order)
+                progress_key(
+                    self._login,
+                    query.source_key,
+                    order,
+                    self._source() == SOURCE_URL and self._exclude_cb.isChecked(),
+                )
             )
             start_cursor = int(progress.get("cursor") or 0)
             start_batch = max(1, int(progress.get("batch") or 1))

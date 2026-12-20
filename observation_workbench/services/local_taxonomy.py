@@ -314,7 +314,10 @@ class TaxonomyStore:
     def add_extra(self, row: tuple) -> None:
         with self._connect() as connection:
             connection.execute(
-                "INSERT OR IGNORE INTO taxa VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'extra')",
+                """INSERT INTO taxa VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'extra')
+                   ON CONFLICT(id) DO UPDATE SET name=excluded.name,
+                       rank=excluded.rank, is_active=1, synonym_ids=''
+                   WHERE taxa.is_active=0""",
                 row,
             )
 

@@ -1471,9 +1471,6 @@ class CacheDB:
                    )""",
                 (action_id, action_id),
             ).fetchone()
-            if vision:
-                self.mark_vision_reviewed(vision["account_login"], [vision["observation_id"]])
-
             # UNION (rather than UNION ALL) also makes this defensive against
             # a malformed legacy lineage cycle.
             retry_rows = conn.execute(
@@ -1487,13 +1484,20 @@ class CacheDB:
                        JOIN descendants AS parent
                          ON child.parent_action_id=parent.local_action_id
                    )
-                   SELECT local_action_id
+                   SELECT local_action_id, account_login, observation_id,
+                          local_action_id IN (SELECT action_id FROM vision_actions) AS vision
                    FROM identify_actions
                    WHERE state='queued'
                      AND local_action_id IN (SELECT local_action_id FROM descendants)
                    ORDER BY created_at, local_action_id""",
                 (int(action_id),),
             ).fetchall()
+            if not vision:
+                vision = next((row for row in retry_rows if row["vision"]), None)
+            if vision:
+                self.mark_vision_reviewed(
+                    vision["account_login"], [vision["observation_id"]]
+                )
             retry_ids = tuple(int(row["local_action_id"]) for row in retry_rows)
             if retry_ids:
                 conn.execute(

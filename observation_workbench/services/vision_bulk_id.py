@@ -89,10 +89,16 @@ class VisionBulkConfig:
         )
 
 
-def progress_key(account_login: str, source_key: str, order: str) -> str:
+def progress_key(
+    account_login: str, source_key: str, order: str, exclude_identified: bool = False
+) -> str:
     """Identity of a resumable position: account + query + direction."""
+    identity = [str(account_login).strip().casefold(), str(source_key), str(order)]
+    # Preserve existing history cursors. Separate URL cursors by membership policy.
+    if not source_key.startswith("identification-history:"):
+        identity.append("unidentified" if exclude_identified else "all")
     canonical = json.dumps(
-        [str(account_login).strip().casefold(), str(source_key), str(order)],
+        identity,
         separators=(",", ":"),
     )
     return "vision:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
@@ -469,11 +475,17 @@ def resolve_name_online(
     found = _exact_fungal_taxa(raw, name)
     if not local_ids or len(raw.get("results") or []) >= 10:
         # A truncated autocomplete response cannot establish uniqueness.
-        candidates = client.get_active_fungal_names(name)
-        records = candidates.get("results") or []
-        if int(candidates.get("total_results") or 0) > len(records):
-            raise ValueError("Incomplete taxon search")
-        found.update(_exact_fungal_taxa(candidates, name))
+        cursor = 0
+        while len(found) < 2:
+            candidates = client.get_active_fungal_names(name, id_above=cursor)
+            records = candidates.get("results") or []
+            found.update(_exact_fungal_taxa(candidates, name))
+            if len(records) >= int(candidates.get("total_results") or 0):
+                break
+            ids = [int(record["id"]) for record in records]
+            if not ids or min(ids) <= cursor or ids != sorted(ids):
+                raise ValueError("Incomplete taxon search")
+            cursor = ids[-1]
     # Autocomplete is a limited list. Verify missing local candidates against
     # live iNat data before using them, including any potential homonyms.
     missing = [tid for tid in local_ids if tid not in found]

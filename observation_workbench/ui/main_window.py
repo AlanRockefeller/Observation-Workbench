@@ -5531,7 +5531,9 @@ class MainWindow(QMainWindow):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         config = dialog.config()
-        key = progress_key(login, config.source_key, config.order)
+        key = progress_key(
+            login, config.source_key, config.order, config.exclude_identified
+        )
         # Recreate the grid even for the same key: the new settings and
         # explicit restart choice must apply to every subsequent click.
         for existing in list(self._visual_bulk_windows):

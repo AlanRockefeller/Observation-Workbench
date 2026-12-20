@@ -1581,13 +1581,16 @@ class INatClient:
         """Autocomplete taxa by name. Returns raw API JSON."""
         return self._get("/taxa/autocomplete", {"q": q, "per_page": per_page})
 
-    def get_active_fungal_names(self, name: str) -> V2Response:
+    def get_active_fungal_names(self, name: str, *, id_above: int = 0) -> V2Response:
         """Check a name against active fungi beyond the autocomplete shortlist."""
         return self._request_v2(
             "GET",
             "/taxa",
             params={
                 "q": name,
+                "order_by": "id",
+                "order": "asc",
+                "id_above": id_above,
                 "taxon_id": 47170,
                 "is_active": "true",
                 "per_page": 500,

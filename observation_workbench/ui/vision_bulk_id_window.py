@@ -335,7 +335,9 @@ class VisionBulkWindow(QMainWindow):
         self.taxonomy = shared_local_taxonomy(settings.cache_dir)
         self.taxonomy.ensure_started()
         self.open_viewer = open_viewer
-        self.session_key = vision.progress_key(login, config.source_key, config.order)
+        self.session_key = vision.progress_key(
+            login, config.source_key, config.order, config.exclude_identified
+        )
         self.thumbs = ThumbnailLoader(client, cache, parent=self)
         self.thumbs.ready.connect(self._photo)
         self.cards = {}
@@ -346,7 +348,8 @@ class VisionBulkWindow(QMainWindow):
         self.closed = False
         self.quota_by_token = {}
         self.revisit = set()
-        self.retry_position = None
+        self.retry_positions = {}
+        self.position = (config.start_cursor, config.start_batch_number)
         self.dna_warning = set()
         self.stale_ids = set()
         self.history = deque(maxlen=10)
@@ -430,6 +433,15 @@ class VisionBulkWindow(QMainWindow):
     def _next(self):
         self._advance(False)
 
+    def _save_position(self, cursor, number):
+        self.position = (cursor, number)
+        earliest = min(
+            self.retry_positions.values(),
+            key=lambda item: item[1],
+            default=self.position,
+        )
+        self.settings.set_vision_bulk_progress(self.session_key, *earliest)
+
     def _advance(self, skip):
         batch = self.current
         ids = {obs.obs_id for obs in batch.page.observations}
@@ -437,10 +449,12 @@ class VisionBulkWindow(QMainWindow):
             # An unconfirmed action may still need a fresh decision, even
             # after this window closes. Only confirmation records it as done.
             retry = ids & (batch.failed_ids | self.revisit)
-            if retry and self.retry_position is None:
-                self.retry_position = (batch.cursor, self.number)
+            for oid in retry:
+                self.retry_positions.setdefault(oid, (batch.cursor, self.number))
             ids -= retry
         self.db.mark_vision_reviewed(self.login, ids)
+        for oid in ids:
+            self.retry_positions.pop(oid, None)
         if batch.ready:
             self.history.append(
                 (
@@ -451,24 +465,14 @@ class VisionBulkWindow(QMainWindow):
             )
         cursor = batch.page.next_cursor
         if batch.page.exhausted:
-            if self.retry_position:
-                self.settings.set_vision_bulk_progress(
-                    self.session_key, *self.retry_position
-                )
-            elif self.config.history and self.config.order == vision.ORDER_OLDEST:
-                self.settings.set_vision_bulk_progress(
-                    self.session_key,
-                    cursor,
-                    self.number + bool(batch.page.observations),
-                )
+            if self.config.history and self.config.order == vision.ORDER_OLDEST:
+                self._save_position(cursor, self.number + bool(batch.page.observations))
             else:
-                self.settings.set_vision_bulk_progress(self.session_key, 0, 1)
+                self._save_position(0, 1)
             self.close()
             return
         self.number += 1
-        self.settings.set_vision_bulk_progress(
-            self.session_key, *(self.retry_position or (cursor, self.number))
-        )
+        self._save_position(cursor, self.number)
         if self.ahead:
             self._show_batch(batch.page.next_cursor, self.ahead.popleft(), advance=True)
         else:
@@ -579,10 +583,7 @@ class VisionBulkWindow(QMainWindow):
         if not self.rendered:
             self.rendered = True
             if not batch.previous:
-                self.settings.set_vision_bulk_progress(
-                    self.session_key,
-                    *(self.retry_position or (batch.cursor, self.number)),
-                )
+                self._save_position(batch.cursor, self.number)
                 # An earlier batch may have covered this observation while
                 # another identification of it was already prefetched.
                 seen = self.db.vision_reviewed_ids(
@@ -848,6 +849,8 @@ class VisionBulkWindow(QMainWindow):
         state = action["state"]
         if state == "confirmed":
             self.revisit.discard(oid)
+            if self.retry_positions.pop(oid, None) is not None:
+                self._save_position(*self.position)
         reason = guard_skip_reason(action.get("last_error_json"))
         if reason == SKIP_RELATIONSHIP_CHANGED:
             self.stale_ids.add(oid)
