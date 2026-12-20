@@ -114,8 +114,9 @@ class _Batch(QObject):
         self.invalidated = window.settings.vision_token_invalidated
         self.quota = window.quota_by_token.setdefault(self.invalidated, Event())
         if previous is not None:
-            self.page, self.verdicts, self.failed_ids = previous
+            self.page, self.verdicts, self.failed_ids, self.fetch_started = previous
             return
+        self.fetch_started = monotonic()
         config = window.config
         options = {
             "order": config.order,
@@ -351,7 +352,7 @@ class VisionBulkWindow(QMainWindow):
         self.retry_positions = {}
         self.position = (config.start_cursor, config.start_batch_number)
         self.dna_warning = set()
-        self.stale_ids = set()
+        self.invalidated_at = {}
         self.history = deque(maxlen=10)
         self.number = config.start_batch_number
         self.current = None
@@ -460,7 +461,7 @@ class VisionBulkWindow(QMainWindow):
                 (
                     self.number,
                     batch.cursor,
-                    (batch.page, batch.verdicts, batch.failed_ids),
+                    (batch.page, batch.verdicts, batch.failed_ids, batch.fetch_started),
                 )
             )
         cursor = batch.page.next_cursor
@@ -596,16 +597,16 @@ class VisionBulkWindow(QMainWindow):
             matches = {
                 obs.obs_id
                 for obs in observations
-                if self._sort_key(obs)[0] == vision.TIER_ALREADY
+                if not self._stale(obs.obs_id)
+                and self._sort_key(obs)[0] == vision.TIER_ALREADY
             }
             self.db.mark_vision_reviewed(self.login, matches)
             for obs in sorted(observations, key=self._sort_key):
                 if obs.obs_id in matches:
                     continue
-                if not batch.previous and obs.obs_id in self.stale_ids:
-                    self.stale_ids.remove(obs.obs_id)
-                    self.states.pop(obs.obs_id, None)
                 card = _Card(self, obs, batch.verdicts[obs.obs_id])
+                if self._stale(obs.obs_id):
+                    card.update_status("Taxon changed · Reload before retrying", True)
                 self.cards[obs.obs_id] = card
             self._arrange()
         self._fill_ahead()
@@ -649,6 +650,10 @@ class VisionBulkWindow(QMainWindow):
             "Click a photo to inspect it. Click a name to post without a comment.    "
             + batch.usage
         )
+
+    def _stale(self, oid):
+        # History snapshots and prefetched pages keep their original fetch time.
+        return self.current.fetch_started <= self.invalidated_at.get(oid, -1)
 
     def _sort_key(self, obs):
         verdict = self.current.verdicts[obs.obs_id]
@@ -725,6 +730,7 @@ class VisionBulkWindow(QMainWindow):
         oid = obs.obs_id
         if (
             self.closed
+            or self._stale(oid)
             or self.states.get(oid, ("", False))[1]
             or not self._check_account()
         ):
@@ -853,8 +859,12 @@ class VisionBulkWindow(QMainWindow):
                 self._save_position(*self.position)
         reason = guard_skip_reason(action.get("last_error_json"))
         if reason == SKIP_RELATIONSHIP_CHANGED:
-            self.stale_ids.add(oid)
-            self._state(oid, "Taxon changed · Reload before retrying", True)
+            self.invalidated_at[oid] = monotonic()
+            self.states.pop(oid, None)
+            if oid in self.cards:
+                self.cards[oid].update_status(
+                    "Taxon changed · Reload before retrying", True
+                )
             return
         if reason == SKIP_DNA_BARCODE:
             self.dna_warning.add(oid)
