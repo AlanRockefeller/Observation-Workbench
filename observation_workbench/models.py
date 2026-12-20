@@ -38,6 +38,7 @@ class StudyTaxon:
     # Name with the genus spelled out for infrageneric ranks, e.g.
     # "Hygrophorus section Picearum"; iNat's bare name is just "Picearum".
     full_name: str = ""
+    is_active: bool | None = None
 
     @property
     def display_name(self) -> str:

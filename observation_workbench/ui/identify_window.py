@@ -282,15 +282,21 @@ class _MycomapVisionSignals(QObject):
 class _MycomapVisionWorker(QRunnable):
     """Run one Vision lookup without blocking or retaining UI objects."""
 
-    def __init__(self, observation_id: int, token: str) -> None:
+    def __init__(
+        self, observation_id: int, token: str, *, stop_events: tuple[threading.Event, ...] = ()
+    ) -> None:
         super().__init__()
         self.setAutoDelete(True)
         self._observation_id = int(observation_id)
         self._token = token
+        self._stop_events = stop_events
         self.signals = _MycomapVisionSignals()
 
     def run(self) -> None:
         try:
+            if any(event.is_set() for event in self._stop_events):
+                self.signals.failed.emit(self._observation_id, RuntimeError("Vision lookup stopped"))
+                return
             result = MycomapVisionClient().identify_inat(
                 self._observation_id,
                 self._token,

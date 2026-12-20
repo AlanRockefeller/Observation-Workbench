@@ -9,6 +9,7 @@ import json
 import logging
 import os
 from pathlib import Path
+from threading import Event
 from typing import List, Optional
 
 from PySide6.QtCore import QSettings, QByteArray
@@ -62,6 +63,7 @@ DEFAULT_NAVIGATION_REPEAT_RATE = 4.0  # observations per second
 
 class AppSettings:
     def __init__(self) -> None:
+        self.vision_token_invalidated = Event()
         self._s = QSettings(ORG_NAME, APP_NAME)
         self._migrate_legacy_settings()
         self._migrate_legacy_cache_dir()
@@ -419,7 +421,14 @@ class AppSettings:
     def vision_bulk_progress(self, key: str) -> dict:
         progress = self.vision_bulk_state.get("progress")
         entry = progress.get(key) if isinstance(progress, dict) else None
-        return entry if isinstance(entry, dict) else {}
+        if not isinstance(entry, dict):
+            return {}
+        batch, cursor = entry.get("batch"), entry.get("cursor")
+        if type(batch) is not int or type(cursor) is not int:
+            return {}
+        if batch < 1 or cursor < 0 or (batch > 1 and not cursor):
+            return {}
+        return {"batch": batch, "cursor": cursor}
 
     def set_vision_bulk_progress(self, key: str, cursor: int, batch: int) -> None:
         state = self.vision_bulk_state
@@ -753,6 +762,9 @@ class AppSettings:
     @mycomap_vision_token.setter
     def mycomap_vision_token(self, value: str) -> None:
         token = str(value or "").strip()
+        if token != self.mycomap_vision_token:
+            self.vision_token_invalidated.set()
+            self.vision_token_invalidated = Event()
         if token:
             self._s.setValue("auth/mycomap_vision_token", token)
         else:

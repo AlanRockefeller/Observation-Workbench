@@ -235,7 +235,7 @@ class HomePage(QWidget):
         column.addWidget(
             _wrapped(
                 "Visual bulk identify posts an ID when you click a thumbnail. "
-                "MycoMap Vision Bulk Identify posts an ID when you click a suggested name."
+                "Clicking a suggested name in MycoMap Vision Bulk Identify requests an ID without a comment."
             )
         )
 

@@ -26,6 +26,7 @@ from observation_workbench.services import vision_bulk_id as vision
 from observation_workbench.services.identification_guard import (
     SKIP_DNA_BARCODE,
     SKIP_REASON_TEXT,
+    SKIP_RELATIONSHIP_CHANGED,
     evaluate_identification_guard,
     guard_skip_reason,
     identification_disagreement_for,
@@ -110,6 +111,8 @@ class _Batch(QObject):
         self.verdicts = {}
         self.usage = ""
         self.token = window.settings.mycomap_vision_token
+        self.invalidated = window.settings.vision_token_invalidated
+        self.quota = window.quota_by_token.setdefault(self.invalidated, Event())
         if previous is not None:
             self.page, self.verdicts, self.failed_ids = previous
             return
@@ -171,6 +174,18 @@ class _Batch(QObject):
         self.timer.stop()
         self.pause_seconds = 0
         while self.waiting and len(self.running) < 2:
+            if self.quota.is_set() or self.invalidated.is_set() or not self.token:
+                message = (
+                    "Vision allowance exhausted"
+                    if self.quota.is_set()
+                    else "Vision token changed or missing · Reload"
+                )
+                self.failed_ids.update(self.waiting)
+                while self.waiting:
+                    self.verdicts[self.waiting.popleft()] = vision.VisionVerdict(
+                        blocked=message
+                    )
+                break
             delay = _pacing.delay()
             if delay:
                 self.pause_seconds = ceil(delay) if delay > 1 else 0
@@ -178,7 +193,11 @@ class _Batch(QObject):
                 break
             _pacing.starts.append(monotonic())
             oid = self.waiting.popleft()
-            worker = _MycomapVisionWorker(oid, self.token)
+            worker = _MycomapVisionWorker(
+                oid,
+                self.token,
+                stop_events=(self.cancelled, self.invalidated, self.quota),
+            )
             self.running[oid] = worker.signals
             worker.signals.loaded.connect(self._answer)
             worker.signals.failed.connect(self._error)
@@ -197,7 +216,9 @@ class _Batch(QObject):
     def _error(self, oid, error):
         self.running.pop(oid)
         status = getattr(error, "status_code", None)
-        if status == 429 and getattr(error, "code", "") != "quota_exceeded":
+        if getattr(error, "code", "") == "quota_exceeded":
+            self.quota.set()
+        if status == 429 and not self.quota.is_set() and not self.invalidated.is_set():
             delay = getattr(error, "retry_after_seconds", None) or 61
             _pacing.defer(delay if delay > 0 else 61)
             attempts = self.retries.get(oid, 0)
@@ -322,7 +343,12 @@ class VisionBulkWindow(QMainWindow):
         self.actions = {}
         self.lookups = {}
         self.shutting_down = False
+        self.closed = False
+        self.quota_by_token = {}
+        self.revisit = set()
+        self.retry_position = None
         self.dna_warning = set()
+        self.stale_ids = set()
         self.history = deque(maxlen=10)
         self.number = config.start_batch_number
         self.current = None
@@ -406,11 +432,14 @@ class VisionBulkWindow(QMainWindow):
 
     def _advance(self, skip):
         batch = self.current
-        ids = [
-            obs.obs_id
-            for obs in batch.page.observations
-            if skip or obs.obs_id not in batch.failed_ids
-        ]
+        ids = {obs.obs_id for obs in batch.page.observations}
+        if not skip:
+            # An unconfirmed action may still need a fresh decision, even
+            # after this window closes. Only confirmation records it as done.
+            retry = ids & (batch.failed_ids | self.revisit)
+            if retry and self.retry_position is None:
+                self.retry_position = (batch.cursor, self.number)
+            ids -= retry
         self.db.mark_vision_reviewed(self.login, ids)
         if batch.ready:
             self.history.append(
@@ -422,7 +451,11 @@ class VisionBulkWindow(QMainWindow):
             )
         cursor = batch.page.next_cursor
         if batch.page.exhausted:
-            if self.config.history and self.config.order == vision.ORDER_OLDEST:
+            if self.retry_position:
+                self.settings.set_vision_bulk_progress(
+                    self.session_key, *self.retry_position
+                )
+            elif self.config.history and self.config.order == vision.ORDER_OLDEST:
                 self.settings.set_vision_bulk_progress(
                     self.session_key,
                     cursor,
@@ -433,13 +466,16 @@ class VisionBulkWindow(QMainWindow):
             self.close()
             return
         self.number += 1
-        self.settings.set_vision_bulk_progress(self.session_key, cursor, self.number)
+        self.settings.set_vision_bulk_progress(
+            self.session_key, *(self.retry_position or (cursor, self.number))
+        )
         if self.ahead:
             self._show_batch(batch.page.next_cursor, self.ahead.popleft(), advance=True)
         else:
             self._show_batch(batch.page.next_cursor)
 
     def _reload(self):
+        # A stale relationship can only be retried from new observation data.
         self.thumbs.retry_failed()
         self._show_batch(self.current.cursor)
 
@@ -490,6 +526,8 @@ class VisionBulkWindow(QMainWindow):
         self._refresh()
 
     def _refresh(self):
+        if self.closed:
+            return
         batch = self.current
         self.back.setEnabled(bool(self.history) and not self.lookups)
         self.reload.setEnabled((bool(batch.error) or batch.ready) and not self.lookups)
@@ -502,7 +540,7 @@ class VisionBulkWindow(QMainWindow):
         destination = "close this window" if last else "go to the next batch"
         self.forward.setToolTip(
             f"After Vision finishes, save your place and {destination}.\n"
-            "Mark this batch as reviewed except for failed lookups, which you can revisit.\n"
+            "Failed lookups and unconfirmed IDs remain available on resume.\n"
             "No additional IDs are posted."
         )
         self.skip.setToolTip(
@@ -542,7 +580,8 @@ class VisionBulkWindow(QMainWindow):
             self.rendered = True
             if not batch.previous:
                 self.settings.set_vision_bulk_progress(
-                    self.session_key, batch.cursor, self.number
+                    self.session_key,
+                    *(self.retry_position or (batch.cursor, self.number)),
                 )
                 # An earlier batch may have covered this observation while
                 # another identification of it was already prefetched.
@@ -562,6 +601,9 @@ class VisionBulkWindow(QMainWindow):
             for obs in sorted(observations, key=self._sort_key):
                 if obs.obs_id in matches:
                     continue
+                if not batch.previous and obs.obs_id in self.stale_ids:
+                    self.stale_ids.remove(obs.obs_id)
+                    self.states.pop(obs.obs_id, None)
                 card = _Card(self, obs, batch.verdicts[obs.obs_id])
                 self.cards[obs.obs_id] = card
             self._arrange()
@@ -680,8 +722,13 @@ class VisionBulkWindow(QMainWindow):
 
     def choose(self, obs, suggestion):
         oid = obs.obs_id
-        if self.states.get(oid, ("", False))[1] or not self._check_account():
+        if (
+            self.closed
+            or self.states.get(oid, ("", False))[1]
+            or not self._check_account()
+        ):
             return
+        self.revisit.add(oid)
         self._state(oid, "Checking " + suggestion.name + "…", True)
         local_ids = tuple(
             match.taxon_id
@@ -755,7 +802,7 @@ class VisionBulkWindow(QMainWindow):
         ):
             self._state(oid, "")
             return
-        if not self._check_account():
+        if self.closed or not self._check_account():
             return
         guard = self.config.guard(dna_confirmed=dna)
         decision = evaluate_identification_guard(
@@ -777,6 +824,7 @@ class VisionBulkWindow(QMainWindow):
                 body="",
                 disagreement=disagreement,
                 guard=guard,
+                vision_review=True,
             )
         except ValueError as exc:
             self._state(oid, str(exc))
@@ -799,8 +847,12 @@ class VisionBulkWindow(QMainWindow):
         oid, name = entry
         state = action["state"]
         if state == "confirmed":
-            self.db.mark_vision_reviewed(self.login, [oid])
+            self.revisit.discard(oid)
         reason = guard_skip_reason(action.get("last_error_json"))
+        if reason == SKIP_RELATIONSHIP_CHANGED:
+            self.stale_ids.add(oid)
+            self._state(oid, "Taxon changed · Reload before retrying", True)
+            return
         if reason == SKIP_DNA_BARCODE:
             self.dna_warning.add(oid)
         text = (
@@ -820,6 +872,7 @@ class VisionBulkWindow(QMainWindow):
             )
             event.ignore()
             return
+        self.closed = True
         for batch in (self.current, *self.ahead):
             if batch:
                 batch.cancelled.set()

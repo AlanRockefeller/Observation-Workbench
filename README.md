@@ -328,7 +328,10 @@ Use **Pending actions** to review queued or failed submissions.
 
 **Next batch** and **Finish** remember the batch for your account across
 searches on this computer, leaving failed Vision lookups eligible for another
-pass. **Skip batch** remembers the whole batch, including unfinished lookups.
+pass. Resume returns to the earliest batch with a failed lookup or
+unconfirmed selection. Once a selection is confirmed, it is remembered
+even if you closed the grid. If the taxon relationship changes, click
+**Reload** before choosing again. **Skip batch** remembers the whole batch, including unfinished lookups.
 Closing the window preserves unfinished work for later. Hidden matches and
 confirmed identifications are remembered automatically.
 

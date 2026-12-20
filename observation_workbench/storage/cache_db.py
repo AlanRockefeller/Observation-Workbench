@@ -77,6 +77,10 @@ CREATE TABLE IF NOT EXISTS bulk_disagree_skip (
     reason      TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS vision_actions (
+    action_id INTEGER PRIMARY KEY
+);
+
 CREATE TABLE IF NOT EXISTS vision_reviewed (
     login TEXT NOT NULL,
     observation_id INTEGER NOT NULL,
@@ -1105,6 +1109,8 @@ class CacheDB:
     def enqueue_identification_or_comment(
         self,
         action: Dict[str, Any],
+        *,
+        vision_review: bool = False,
     ) -> IdentifyEnqueueResult:
         """Atomically deduplicate a durable identification or comment action."""
         prepared = _validate_identify_action(action)
@@ -1131,13 +1137,17 @@ class CacheDB:
                 (prepared["deduplication_key"], *IDENTIFY_UNRESOLVED_STATES),
             ).fetchone()
             if row is not None:
-                conn.commit()
-                return IdentifyEnqueueResult(
-                    duplicate_action_id=int(row["local_action_id"])
+                result = IdentifyEnqueueResult(duplicate_action_id=int(row["local_action_id"]))
+            else:
+                cursor = self._insert_identify_action(conn, prepared, now)
+                result = IdentifyEnqueueResult(inserted_action_id=int(cursor.lastrowid))
+            if vision_review:
+                conn.execute(
+                    "INSERT OR IGNORE INTO vision_actions(action_id) VALUES (?)",
+                    (result.action_id,),
                 )
-            cursor = self._insert_identify_action(conn, prepared, now)
             conn.commit()
-            return IdentifyEnqueueResult(inserted_action_id=int(cursor.lastrowid))
+            return result
         except Exception:
             conn.rollback()
             raise
@@ -1444,6 +1454,25 @@ class CacheDB:
             if not cursor.rowcount:
                 conn.commit()
                 return IdentifyConfirmationResult()
+
+            # A confirmation may arrive after the grid closes or via a
+            # manual retry. Commit review history with the journal transition.
+            vision = conn.execute(
+                """WITH RECURSIVE lineage(id) AS (
+                       SELECT ?
+                       UNION
+                       SELECT a.parent_action_id FROM identify_actions a
+                       JOIN lineage l ON l.id=a.local_action_id
+                       WHERE a.parent_action_id IS NOT NULL
+                   )
+                   SELECT account_login, observation_id FROM identify_actions
+                   WHERE local_action_id=? AND EXISTS (
+                       SELECT 1 FROM lineage JOIN vision_actions ON action_id=id
+                   )""",
+                (action_id, action_id),
+            ).fetchone()
+            if vision:
+                self.mark_vision_reviewed(vision["account_login"], [vision["observation_id"]])
 
             # UNION (rather than UNION ALL) also makes this defensive against
             # a malformed legacy lineage cycle.

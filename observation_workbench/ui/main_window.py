@@ -2094,7 +2094,7 @@ class MainWindow(QMainWindow):
                 "MycoMap Vision Bulk Identify",
                 "Review your past fungal IDs or an iNaturalist search in batches "
                 "sorted by confidence. Click a photo to inspect it or a suggested "
-                "name to post an identification without a comment.",
+                "name to request an identification without a comment.",
                 "Action → MycoMap Vision Bulk Identify…",
                 "Needs sign-in + Vision token",
                 self._start_vision_bulk_id,
@@ -5532,11 +5532,16 @@ class MainWindow(QMainWindow):
             return
         config = dialog.config()
         key = progress_key(login, config.source_key, config.order)
-        for existing in self._visual_bulk_windows:
-            if existing.session_key == key:
-                existing.showMaximized()
+        # Recreate the grid even for the same key: the new settings and
+        # explicit restart choice must apply to every subsequent click.
+        for existing in list(self._visual_bulk_windows):
+            if existing.session_key == key and not existing.close():
                 existing.raise_()
                 existing.activateWindow()
+                QMessageBox.information(
+                    self, "Setup not applied",
+                    "Wait for pending name lookups to finish, then reopen setup.",
+                )
                 return
         window = VisionBulkWindow(
             config,

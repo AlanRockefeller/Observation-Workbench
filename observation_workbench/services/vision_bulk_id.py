@@ -267,6 +267,8 @@ class VisionSuggestion:
     def matches(
         self, taxon: StudyTaxon, matches_name: Callable[[int, str], bool]
     ) -> bool:
+        if taxon.is_active is False:
+            return matches_name(taxon.taxon_id, self.name)
         return self.name.casefold() == taxon.name.strip().casefold() or matches_name(
             taxon.taxon_id, self.name
         )
@@ -297,6 +299,12 @@ class VisionVerdict:
         """Hide agreement at the user's rank or any broader rank in its lineage."""
         if self.blocked:
             return False
+        if taxon.is_active is False:
+            # Old ancestry and spelling cannot resolve a split.
+            return any(
+                candidate and candidate.matches(taxon, matches_name)
+                for candidate in (self.primary, self.top_species)
+            )
         ancestors = _ancestry_ids(taxon)
         for candidate in (self.primary, self.top_species):
             if candidate is None:
@@ -459,6 +467,13 @@ def resolve_name_online(
     """Return exact fungal names. The UI confirms any difference in rank."""
     raw = client.get_taxa_autocomplete(name, per_page=10)
     found = _exact_fungal_taxa(raw, name)
+    if not local_ids or len(raw.get("results") or []) >= 10:
+        # A truncated autocomplete response cannot establish uniqueness.
+        candidates = client.get_active_fungal_names(name)
+        records = candidates.get("results") or []
+        if int(candidates.get("total_results") or 0) > len(records):
+            raise ValueError("Incomplete taxon search")
+        found.update(_exact_fungal_taxa(candidates, name))
     # Autocomplete is a limited list. Verify missing local candidates against
     # live iNat data before using them, including any potential homonyms.
     missing = [tid for tid in local_ids if tid not in found]

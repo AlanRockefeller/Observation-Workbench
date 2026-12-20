@@ -407,6 +407,7 @@ class IdentifyActionManager(QObject):
         body: str = "",
         disagreement: bool | None = None,
         guard: IdentificationGuard | None = None,
+        vision_review: bool = False,
     ) -> IdentifyEnqueueResult:
         payload: dict[str, Any] = {"taxon_id": int(taxon_id), "body": body}
         # Only journal the disagreement flag when explicitly requested so a
@@ -426,7 +427,9 @@ class IdentifyActionManager(QObject):
             payload=payload,
             desired_state=None,
         )
-        result = self._db.enqueue_identification_or_comment(action)
+        result = self._db.enqueue_identification_or_comment(
+            action, vision_review=vision_review
+        )
         self._emit_enqueue_changes(result)
         return result
 

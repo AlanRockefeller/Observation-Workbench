@@ -220,6 +220,7 @@ class TaxonIndex:
         taxon_id = int(taxon_id)
         if taxon_id in self._taxa:
             return
+        self._successors.pop(taxon_id, None)
         self._taxa[taxon_id] = (name, common, rank, 0, 0.0)
         key = name.casefold()
         if key in self._aliases and self._aliases[key] != taxon_id:
