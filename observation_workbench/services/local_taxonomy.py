@@ -99,6 +99,7 @@ class TaxonIndex:
         inactive: list[tuple[int, str, str]] = []
         self._successors: dict[int, int] = {}
         self._aliases: dict[str, int | None] = {}
+        self._former_names: dict[int, str] = {}
         for (
             taxon_id,
             name,
@@ -128,6 +129,7 @@ class TaxonIndex:
                 terms.append((_words(common), taxon_id, "", 2))
         for old_id, name, synonym_ids in inactive:
             key = name.casefold()
+            self._former_names[old_id] = key
             targets = [s for s in str(synonym_ids).split(",") if s.strip()]
             # A split has several successors; guessing one would be wrong.
             if len(targets) != 1 or not targets[0].isdigit():
@@ -184,6 +186,8 @@ class TaxonIndex:
         best: dict[int, tuple[tuple, str]] = {}
         for term_index in {self._index_terms[i] for i in range(start, stop)}:
             words, taxon_id, matched_name, kind = self._terms[term_index]
+            if kind == 1 and self._aliases.get(matched_name.casefold()) != taxon_id:
+                continue
             position = 0
             first_word_hit = False
             for token_number, token in enumerate(tokens):
@@ -221,7 +225,23 @@ class TaxonIndex:
         if taxon_id in self._taxa:
             return
         self._successors.pop(taxon_id, None)
+        former = self._former_names.pop(taxon_id, None)
         self._taxa[taxon_id] = (name, common, rank, 0, 0.0)
+        if former is not None:
+            # A spelling can be shared by several inactive taxa. Recompute
+            # only that spelling, preserving any remaining unambiguous alias.
+            targets = {
+                self._successors.get(old_id)
+                for old_id, spelling in self._former_names.items()
+                if spelling == former
+            }
+            target = next(iter(targets)) if len(targets) == 1 else None
+            if target is not None and any(
+                tid != target and entry[0].casefold() == former
+                for tid, entry in self._taxa.items()
+            ):
+                target = None
+            self._aliases[former] = target
         key = name.casefold()
         if key in self._aliases and self._aliases[key] != taxon_id:
             self._aliases[key] = None
