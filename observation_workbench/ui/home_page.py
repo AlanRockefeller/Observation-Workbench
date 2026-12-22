@@ -234,9 +234,8 @@ class HomePage(QWidget):
         column.addWidget(more)
         column.addWidget(
             _wrapped(
-                "The bulk tools show you a preview and ask before changing anything "
-                "on iNaturalist; Visual bulk identify instead posts one "
-                "identification to each thumbnail you click, and nothing else."
+                "Visual bulk identify posts an ID when you click a thumbnail. "
+                "Clicking a suggested name in MycoMap Vision Bulk Identify requests an ID without a comment."
             )
         )
 

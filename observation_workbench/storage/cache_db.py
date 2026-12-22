@@ -77,6 +77,16 @@ CREATE TABLE IF NOT EXISTS bulk_disagree_skip (
     reason      TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS vision_actions (
+    action_id INTEGER PRIMARY KEY
+);
+
+CREATE TABLE IF NOT EXISTS vision_reviewed (
+    login TEXT NOT NULL,
+    observation_id INTEGER NOT NULL,
+    PRIMARY KEY (login, observation_id)
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS visual_bulk_sessions (
     session_key     TEXT PRIMARY KEY,
     account_login   TEXT NOT NULL,
@@ -1099,6 +1109,8 @@ class CacheDB:
     def enqueue_identification_or_comment(
         self,
         action: Dict[str, Any],
+        *,
+        vision_review: bool = False,
     ) -> IdentifyEnqueueResult:
         """Atomically deduplicate a durable identification or comment action."""
         prepared = _validate_identify_action(action)
@@ -1125,13 +1137,17 @@ class CacheDB:
                 (prepared["deduplication_key"], *IDENTIFY_UNRESOLVED_STATES),
             ).fetchone()
             if row is not None:
-                conn.commit()
-                return IdentifyEnqueueResult(
-                    duplicate_action_id=int(row["local_action_id"])
+                result = IdentifyEnqueueResult(duplicate_action_id=int(row["local_action_id"]))
+            else:
+                cursor = self._insert_identify_action(conn, prepared, now)
+                result = IdentifyEnqueueResult(inserted_action_id=int(cursor.lastrowid))
+            if vision_review:
+                conn.execute(
+                    "INSERT OR IGNORE INTO vision_actions(action_id) VALUES (?)",
+                    (result.action_id,),
                 )
-            cursor = self._insert_identify_action(conn, prepared, now)
             conn.commit()
-            return IdentifyEnqueueResult(inserted_action_id=int(cursor.lastrowid))
+            return result
         except Exception:
             conn.rollback()
             raise
@@ -1439,6 +1455,22 @@ class CacheDB:
                 conn.commit()
                 return IdentifyConfirmationResult()
 
+            # A confirmation may arrive after the grid closes or via a
+            # manual retry. Commit review history with the journal transition.
+            vision = conn.execute(
+                """WITH RECURSIVE lineage(id) AS (
+                       SELECT ?
+                       UNION
+                       SELECT a.parent_action_id FROM identify_actions a
+                       JOIN lineage l ON l.id=a.local_action_id
+                       WHERE a.parent_action_id IS NOT NULL
+                   )
+                   SELECT account_login, observation_id FROM identify_actions
+                   WHERE local_action_id=? AND EXISTS (
+                       SELECT 1 FROM lineage JOIN vision_actions ON action_id=id
+                   )""",
+                (action_id, action_id),
+            ).fetchone()
             # UNION (rather than UNION ALL) also makes this defensive against
             # a malformed legacy lineage cycle.
             retry_rows = conn.execute(
@@ -1452,13 +1484,20 @@ class CacheDB:
                        JOIN descendants AS parent
                          ON child.parent_action_id=parent.local_action_id
                    )
-                   SELECT local_action_id
+                   SELECT local_action_id, account_login, observation_id,
+                          local_action_id IN (SELECT action_id FROM vision_actions) AS vision
                    FROM identify_actions
                    WHERE state='queued'
                      AND local_action_id IN (SELECT local_action_id FROM descendants)
                    ORDER BY created_at, local_action_id""",
                 (int(action_id),),
             ).fetchall()
+            if not vision:
+                vision = next((row for row in retry_rows if row["vision"]), None)
+            if vision:
+                self.mark_vision_reviewed(
+                    vision["account_login"], [vision["observation_id"]]
+                )
             retry_ids = tuple(int(row["local_action_id"]) for row in retry_rows)
             if retry_ids:
                 conn.execute(
@@ -1695,6 +1734,28 @@ class CacheDB:
     _VISUAL_BULK_ITEM_COLUMNS = frozenset(
         {"action_id", "withdraw_action_id", "local_state", "note"}
     )
+
+    def vision_reviewed_ids(self, login: str, ids: Iterable[int]) -> set[int]:
+        """Look up one API page at a time, bounded by the API page size."""
+        values = tuple(ids)
+        if not values:
+            return set()
+        placeholders = ",".join("?" for _ in values)
+        rows = self._conn().execute(
+            f"SELECT observation_id FROM vision_reviewed WHERE login=? AND observation_id IN ({placeholders})",
+            (login.casefold(), *values),
+        )
+        return {row[0] for row in rows}
+
+    def mark_vision_reviewed(self, login: str, ids: Iterable[int]) -> None:
+        values = tuple(ids)
+        if not values:
+            return
+        pairs = ",".join("(?,?)" for _ in values)
+        self._conn().execute(
+            f"INSERT OR IGNORE INTO vision_reviewed (login, observation_id) VALUES {pairs}",
+            [value for oid in values for value in (login.casefold(), oid)],
+        )
 
     def get_visual_bulk_session(self, session_key: str) -> Optional[Dict[str, Any]]:
         row = (

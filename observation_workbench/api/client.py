@@ -1517,6 +1517,22 @@ class INatClient:
                 return None
         return None
 
+    def get_identification_history(
+        self, login: str, taxon_id: int, *, newest: bool, cursor: int, per_page: int
+    ) -> Dict:
+        """Page by identification ID, including earlier IDs since withdrawn."""
+        params = {
+            "user_login": login,
+            "taxon_id": taxon_id,
+            "current": "any",
+            "order_by": "id",
+            "order": "desc" if newest else "asc",
+            "per_page": per_page,
+        }
+        if cursor > 0:
+            params["id_below" if newest else "id_above"] = cursor
+        return self._get("/identifications", params)
+
     def get_identifications(
         self,
         user_login: str,
@@ -1564,6 +1580,23 @@ class INatClient:
     def get_taxa_autocomplete(self, q: str, per_page: int = 10) -> Dict:
         """Autocomplete taxa by name. Returns raw API JSON."""
         return self._get("/taxa/autocomplete", {"q": q, "per_page": per_page})
+
+    def get_active_fungal_names(self, name: str, *, id_above: int = 0) -> V2Response:
+        """Check a name against active fungi beyond the autocomplete shortlist."""
+        return self._request_v2(
+            "GET",
+            "/taxa",
+            params={
+                "q": name,
+                "order_by": "id",
+                "order": "asc",
+                "id_above": id_above,
+                "taxon_id": 47170,
+                "is_active": "true",
+                "per_page": 500,
+                "fields": "id,name,rank,is_active,ancestry,iconic_taxon_id",
+            },
+        )
 
     def get_taxa_page_v2(
         self,

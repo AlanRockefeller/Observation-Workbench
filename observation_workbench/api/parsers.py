@@ -86,6 +86,9 @@ def parse_taxon(raw: Optional[Dict]) -> Optional[StudyTaxon]:
         return StudyTaxon(
             taxon_id=taxon_id,
             name=name,
+            is_active=(
+                raw["is_active"] if isinstance(raw.get("is_active"), bool) else None
+            ),
             common_name=raw.get("preferred_common_name")
             or raw.get("english_common_name")
             or "",

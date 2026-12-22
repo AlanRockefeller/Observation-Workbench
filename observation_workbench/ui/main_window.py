@@ -1888,6 +1888,7 @@ class MainWindow(QMainWindow):
         )
         act_visual_bulk.triggered.connect(self._start_visual_bulk_id)
         action_menu.addAction(act_visual_bulk)
+        action_menu.addAction("MycoMap Vision Bulk Identify…", self._start_vision_bulk_id)
         action_menu.addSeparator()
         act_dna_vote_review = QAction("Review DNA-contested identifications…", self)
         act_dna_vote_review.setToolTip(
@@ -2080,6 +2081,25 @@ class MainWindow(QMainWindow):
                 self._open_identify_setup,
             ),
             WelcomeFeature(
+                "Visual bulk identify",
+                "Fix a widespread misidentification fast: scan a dense grid of "
+                "thumbnails from any search and click each observation that should "
+                "get your predefined identification. Only clicked observations are "
+                "changed.",
+                "Action → Visual bulk identify from URL…",
+                "Needs sign-in",
+                self._start_visual_bulk_id,
+            ),
+            WelcomeFeature(
+                "MycoMap Vision Bulk Identify",
+                "Review your past fungal IDs or an iNaturalist search in batches "
+                "sorted by confidence. Click a photo to inspect it or a suggested "
+                "name to request an identification without a comment.",
+                "Action → MycoMap Vision Bulk Identify…",
+                "Needs sign-in + Vision token",
+                self._start_vision_bulk_id,
+            ),
+            WelcomeFeature(
                 "Agree to DNA-backed IDs",
                 "Help sequenced observations reach the right community ID by agreeing "
                 "with DNA-backed identifications, one at a time with a preview and "
@@ -2120,16 +2140,6 @@ class MainWindow(QMainWindow):
                 "Action → Bulk disagree to taxon from URL…",
                 "Needs sign-in",
                 self._start_bulk_disagree_setup,
-            ),
-            WelcomeFeature(
-                "Visual bulk identify",
-                "Fix a widespread misidentification fast: scan a dense grid of "
-                "thumbnails from any search and click each observation that should "
-                "get your predefined identification. Only clicked observations are "
-                "changed.",
-                "Action → Visual bulk identify from URL…",
-                "Needs sign-in",
-                self._start_visual_bulk_id,
             ),
             WelcomeFeature(
                 "Review DNA-contested identifications",
@@ -5508,6 +5518,50 @@ class MainWindow(QMainWindow):
         }
         self._disagree_progress_title = "Bulk Disagree to Taxon from URL"
         self._start_bulk_disagree_plan(dlg.observation_query)
+
+    def _start_vision_bulk_id(self) -> None:
+        if not self._require_auth():
+            return
+        from observation_workbench.ui.vision_bulk_id_dialogs import VisionBulkSetupDialog
+        from observation_workbench.ui.vision_bulk_id_window import VisionBulkWindow
+        from observation_workbench.services.vision_bulk_id import progress_key
+
+        login = self._auth_state.login
+        dialog = VisionBulkSetupDialog(self._settings, login=login, parent=self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        config = dialog.config()
+        key = progress_key(
+            login, config.source_key, config.order, config.exclude_identified
+        )
+        # Recreate the grid even for the same key: the new settings and
+        # explicit restart choice must apply to every subsequent click.
+        for existing in list(self._visual_bulk_windows):
+            if existing.session_key == key and not existing.close():
+                existing.raise_()
+                existing.activateWindow()
+                QMessageBox.information(
+                    self, "Setup not applied",
+                    "Wait for pending name lookups to finish, then reopen setup.",
+                )
+                return
+        window = VisionBulkWindow(
+            config,
+            login=login,
+            settings=self._settings,
+            client=self._client,
+            cache=self._disk_cache,
+            db=self._db,
+            manager=self._identify_actions,
+            read_token=self._current_identify_read_token,
+            open_viewer=self._open_visual_bulk_viewer,
+            pending=self._open_pending_identify_actions,
+        )
+        self._visual_bulk_windows.add(window)
+        window.destroyed.connect(
+            lambda *_args, w=window: self._visual_bulk_windows.discard(w)
+        )
+        window.showMaximized()
 
     def _start_visual_bulk_id(self) -> None:
         """Open the Visual Bulk Identify setup, then its maximized grid window."""

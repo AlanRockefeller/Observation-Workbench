@@ -116,9 +116,9 @@ class WelcomeDialog(QDialog):
         body_layout.addWidget(_section_title("Everything else the program can do"))
         body_layout.addWidget(
             _wrapped(
-                "All of these are also in the <b>Action</b> menu. The bulk tools "
-                "always show you a preview and ask before changing anything on "
-                "iNaturalist."
+                "All of these are also in the <b>Action</b> menu. "
+                "Visual bulk identify posts an ID when you click a thumbnail. "
+                "Clicking a suggested name in MycoMap Vision Bulk Identify requests an ID without a comment."
             )
         )
         grid = QGridLayout()

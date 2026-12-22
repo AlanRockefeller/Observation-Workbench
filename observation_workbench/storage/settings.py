@@ -9,6 +9,7 @@ import json
 import logging
 import os
 from pathlib import Path
+from threading import Event
 from typing import List, Optional
 
 from PySide6.QtCore import QSettings, QByteArray
@@ -62,6 +63,7 @@ DEFAULT_NAVIGATION_REPEAT_RATE = 4.0  # observations per second
 
 class AppSettings:
     def __init__(self) -> None:
+        self.vision_token_invalidated = Event()
         self._s = QSettings(ORG_NAME, APP_NAME)
         self._migrate_legacy_settings()
         self._migrate_legacy_cache_dir()
@@ -379,6 +381,66 @@ class AppSettings:
         items = [entry] + [item for item in items if ident(item) != wanted]
         state[key] = items[: self.VISUAL_BULK_HISTORY_MAX]
         self.visual_bulk_state = state
+
+    @property
+    def vision_bulk_state(self) -> dict:
+        """Setup history, options and resume positions for MycoMap Vision
+        Bulk Identify (JSON object).
+
+        Keys: ``urls`` (list[str]), ``source`` ("mine" or "url"), ``order``,
+        ``batch_size``, ``card_size`` (ints), ``skip_dna_barcode``,
+        ``exclude_identified`` (bools), ``prefetch_count`` (int) and ``progress``
+        ({key: {cursor, batch}}).  Malformed values are ignored by readers.
+        """
+        raw = self._s.value("vision_bulk/state", "", type=str)
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except (TypeError, ValueError):
+            parsed = {}
+        return parsed if isinstance(parsed, dict) else {}
+
+    @vision_bulk_state.setter
+    def vision_bulk_state(self, value: dict) -> None:
+        self._s.setValue(
+            "vision_bulk/state", json.dumps(value if isinstance(value, dict) else {})
+        )
+
+    def update_vision_bulk_state(self, **changes) -> dict:
+        state = self.vision_bulk_state
+        state.update(changes)
+        self.vision_bulk_state = state
+        return state
+
+    def remember_vision_bulk_url(self, url: str) -> None:
+        state = self.vision_bulk_state
+        existing = state.get("urls")
+        items = [u for u in (existing if isinstance(existing, list) else []) if u != url]
+        state["urls"] = ([url] + items)[: self.VISUAL_BULK_HISTORY_MAX]
+        self.vision_bulk_state = state
+
+    def vision_bulk_progress(self, key: str) -> dict:
+        progress = self.vision_bulk_state.get("progress")
+        entry = progress.get(key) if isinstance(progress, dict) else None
+        if not isinstance(entry, dict):
+            return {}
+        batch, cursor = entry.get("batch"), entry.get("cursor")
+        if type(batch) is not int or type(cursor) is not int:
+            return {}
+        if batch < 1 or cursor < 0 or (batch > 1 and not cursor):
+            return {}
+        return {"batch": batch, "cursor": cursor}
+
+    def set_vision_bulk_progress(self, key: str, cursor: int, batch: int) -> None:
+        state = self.vision_bulk_state
+        progress = state.get("progress")
+        progress = progress if isinstance(progress, dict) else {}
+        progress.pop(key, None)
+        progress[key] = {"cursor": int(cursor), "batch": int(batch)}
+        # Keep the most recently used positions only.
+        while len(progress) > 40:
+            progress.pop(next(iter(progress)))
+        state["progress"] = progress
+        self.vision_bulk_state = state
 
     # ------------------------------------------------------------------
     # Bulk disagree setup defaults
@@ -700,6 +762,9 @@ class AppSettings:
     @mycomap_vision_token.setter
     def mycomap_vision_token(self, value: str) -> None:
         token = str(value or "").strip()
+        if token != self.mycomap_vision_token:
+            self.vision_token_invalidated.set()
+            self.vision_token_invalidated = Event()
         if token:
             self._s.setValue("auth/mycomap_vision_token", token)
         else:
