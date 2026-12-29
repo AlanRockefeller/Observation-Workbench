@@ -30,8 +30,9 @@ a read. The user presses Submit on each observation after looking at the photos.
      a swap get moved or orphaned.
 
 3. **Survey the field values people actually typed.**
-   - Run `scripts/survey_field_values.py` with each new name, its taxon ID and
-     every alias: basionym, old combinations, temporary code.
+   - Run `.venv/bin/python .claude/skills/paper-to-plan/scripts/survey_field_values.py`
+     with each new name, its taxon ID and every alias: basionym, old
+     combinations, temporary code.
    - Values marked `=` already match. Unmarked values are either other spellings
      of the same thing, which go in `field_values`, or evidence pointing
      elsewhere, which stays out and gets held.
@@ -62,8 +63,8 @@ a read. The user presses Submit on each observation after looking at the photos.
    - Run:
      `.venv/bin/python tools/plan_from_name_changes.py name_changes.csv OUT_DIR --login LOGIN`
    - Then run the dry run:
-     `scripts/dry_run_plans.py --login LOGIN OUT_DIR/plan_*.csv`. It loads each
-     plan through the app's own code.
+     `.venv/bin/python .claude/skills/paper-to-plan/scripts/dry_run_plans.py --login LOGIN OUT_DIR/plan_*.csv`.
+     It loads each plan through the app's own code.
    - Check every plan observation loads.
    - Check no sequence-backed row is an explicit disagreement, unless the target
      really is an ancestor of the current taxon.

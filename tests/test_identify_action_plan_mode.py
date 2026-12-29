@@ -403,6 +403,34 @@ class IdentifyActionPlanModeTests(unittest.TestCase):
         self.assertEqual(window._start_detail_request.call_args.args[0], [1])
         self.assertNotIn("Ready", window._plan_banner.state_text())
 
+    def test_stopped_tracking_ignores_a_read_that_began_before_the_write(self):
+        window = self.submitted_window()
+        window._detail_states[1].status = "in_flight"
+        version = window._observation_refresh_versions.get(1, 0)
+        row = journal(77, "tracking_cancelled", taxon_id=4)
+        self.set_journal(window, row)
+        window._action_manager_changed(row)
+        self.assertGreater(window._observation_refresh_versions[1], version)
+        self.assertEqual(window._detail_states[1].status, "not_requested")
+
+    def test_stopped_tracking_rereads_a_row_submitted_in_an_earlier_session(self):
+        rows = [PlannedAction(1, taxon_id=4, taxon_name="Lyophyllum elephantinum")]
+        for change, reread in (
+            (journal(5, "tracking_cancelled", taxon_id=4), True),
+            (journal(5, "tracking_cancelled", taxon_id=3), False),
+            (journal(5, "tracking_cancelled", login="other", taxon_id=4), False),
+        ):
+            with self.subTest(change["payload_json"], login=change["account_login"]):
+                window = self.make_window([obs(1, ident("fan", DECASTES))], rows)
+                self.set_journal(window, change)
+                self.mark_fresh(window, 1)
+                window._start_detail_request.reset_mock()
+                window._action_manager_changed(change)
+                self.assertEqual(window._start_detail_request.called, reread)
+                self.assertEqual(
+                    "Ready" in window._plan_banner.state_text(), not reread
+                )
+
     def test_another_accounts_submission_does_not_block_this_one(self):
         window = self.submitted_window()
         self.set_journal(window, journal(77, "confirmed", taxon_id=4))

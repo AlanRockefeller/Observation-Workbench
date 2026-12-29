@@ -83,6 +83,34 @@ class RecoveryNoticeTests(unittest.TestCase):
         self.assertEqual(notice.send_count, 1)
         self.assertIn("1 more retry stays paused", notice.text)
 
+    def test_branching_retries_offer_only_one_for_the_whole_write(self):
+        payload = {"body": "hello"}
+        rows = [
+            row(1, "ambiguous", "comment", payload=payload),
+            row(2, "ambiguous", "comment", parent=1, payload=payload),
+            row(3, "queued", "comment", parent=1, payload=payload),
+            row(4, "queued", "comment", parent=2, payload=payload),
+        ]
+        for ordered in (rows, rows[::-1]):
+            notice = build_recovery_notice(ordered, login=ME, signed_in=True)
+            self.assertEqual(notice.send_ids, (3,))
+            self.assertEqual(notice.text.count("retry is ready"), 1)
+            self.assertIn("1 more retry stays paused", notice.text)
+        self.assertEqual(rows_to_check(rows, ME), [1, 2])
+        # Confirming either branch settles the write for both.
+        rows[2] = row(3, "confirmed", "comment", parent=1, payload=payload)
+        self.assertEqual(pending_items(rows), [])
+
+    def test_retries_of_an_untracked_write_are_still_offered_once(self):
+        rows = [
+            row(1, "tracking_cancelled", "comment"),
+            row(2, "queued", "comment", parent=1),
+            row(3, "queued", "comment", parent=1),
+        ]
+        notice = build_recovery_notice(rows, login=ME, signed_in=True)
+        self.assertEqual(notice.send_ids, (2,))
+        self.assertIn("1 more retry stays paused", notice.text)
+
     def test_long_lists_are_cut_short_but_everything_is_counted(self):
         rows = [row(i, "queued") for i in range(1, 81)]
         notice = build_recovery_notice(rows, login=ME, signed_in=True)

@@ -249,6 +249,56 @@ class NameChangePlannerTests(unittest.TestCase):
             self.assertEqual(result.unsequenced, [])
             self.assertEqual(sum(s.held for s in result.summaries), 2)
 
+    def test_evidence_that_fits_two_changes_is_held_in_either_order(self):
+        other = dict(TARGET, id=5, name="Lyophyllum novum")
+        shared = ("Provisional Species Name", "L. sp. 'shared'")
+        only_b = ("Provisional Species Name", "L. sp. 'B'")
+        records = [
+            # Someone identified it as each new name; no sequence, no field.
+            record(1, ident("x", TARGET), ident("y", other)),
+            # Finished as A, but its field names both.
+            record(
+                2,
+                ident("x", TARGET),
+                ident("y", TARGET),
+                grade="research",
+                taxon=TARGET,
+                fields=[shared],
+            ),
+            # Finished as A, but its field names only B: still a vote for B.
+            record(
+                3,
+                ident("x", TARGET),
+                ident("y", TARGET),
+                grade="research",
+                taxon=TARGET,
+                fields=[only_b],
+            ),
+        ]
+        rows = [
+            "4,Lyophyllum elephantinum,L. sp. 'shared'\n",
+            "5,Lyophyllum novum,L. sp. 'B'|L. sp. 'shared'\n",
+        ]
+        for ordered in (rows, rows[::-1]):
+            result = build_name_change_plans(
+                parse_name_changes(
+                    "taxon_id,taxon_name,field_values\n" + "".join(ordered)
+                ),
+                login=ME,
+                fetch_observations=lambda p: fake_search(records, p),
+                fetch_taxa=lambda ids: [TARGET, other],
+            )
+            holds = {h.observation_id: h.reason for h in result.hold}
+            self.assertEqual(set(holds), {1, 2})
+            for reason in holds.values():
+                self.assertIn("Lyophyllum elephantinum", reason)
+                self.assertIn("Lyophyllum novum", reason)
+            self.assertEqual(result.unsequenced, [])
+            self.assertEqual(result.sequence_backed, [])
+            self.assertEqual(
+                [(a.observation_id, a.taxon_id) for a in result.demotes], [(3, 5)]
+            )
+
     def test_tag_others_no_also_covers_followup_comments(self):
         changes = parse_name_changes(
             "taxon_id,taxon_name,tag_others\n4,Lyophyllum elephantinum,no\n"

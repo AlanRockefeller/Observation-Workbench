@@ -21,9 +21,10 @@ Each observation found is sorted into one of:
   judged from the photos.
 * ``demotes``: sequence-backed, but now Research Grade as another taxon, so
   the vote drops it to Needs ID until the other identifiers update.
-* ``hold``: a sequence or a field that names something else, an observer who
-  opted out of community ID (there or account-wide), or an ID listed in any
-  change's hold list.
+* ``hold``: a sequence or a field that names something else, evidence that
+  fits more than one of the changes equally, an observer who opted out of
+  community ID (there or account-wide), or an ID listed in any change's hold
+  list.
 * skipped: already Research Grade at the taxon, casual, or nothing to add.
 
 An observation found under several name changes is judged against each of them
@@ -126,6 +127,8 @@ class _Candidate:
     action: Optional[PlannedAction]
     reason: str
     observation: StudyObservation
+    # A name field matches this change, whatever the outcome above.
+    named: bool = False
 
 
 @dataclass
@@ -241,7 +244,17 @@ def build_name_change_plans(
             elif kind == KIND_CASUAL:
                 summary.casual += 1
             candidates.setdefault(observation.obs_id, []).append(
-                _Candidate(index, change, kind, action, reason, observation)
+                _Candidate(
+                    index,
+                    change,
+                    kind,
+                    action,
+                    reason,
+                    observation,
+                    named=any(
+                        normalize_name(v) in wanted for v in _name_labels(observation)
+                    ),
+                )
             )
 
     chosen = [_choose(found) for found in candidates.values()]
@@ -253,16 +266,15 @@ def build_name_change_plans(
 def _choose(found: Sequence[_Candidate]) -> _Candidate:
     """The one outcome for an observation found under one or more name changes."""
     backed = [c for c in found if c.kind in (KIND_SEQUENCE_BACKED, KIND_DEMOTES)]
-    if len({c.change.taxon_id for c in backed}) > 1:
-        names = ", ".join(dict.fromkeys(c.change.taxon_name for c in backed))
-        return replace(
-            backed[0],
-            kind=KIND_HOLD,
-            action=None,
-            reason=f"Fields match more than one name change: {names}",
-        )
     if backed:
-        return backed[0]
+        # A change already finished here still competes when the fields name it
+        # too: voting for the other one would undo a result they support.
+        rivals = [
+            c for c in found if c in backed or (c.kind == KIND_DONE and c.named)
+        ]
+        return _hold_if_contested(
+            backed[0], rivals, "Fields match more than one name change"
+        )
     for kind in (KIND_DONE, KIND_CASUAL):
         for candidate in found:
             if candidate.kind == kind:
@@ -273,7 +285,28 @@ def _choose(found: Sequence[_Candidate]) -> _Candidate:
         return next(
             (c for c in held if c.observation.obs_id in c.change.hold), held[0]
         )
-    return found[0]
+    return _hold_if_contested(
+        found[0], found, "Identified as more than one of the new names, no sequence"
+    )
+
+
+def _hold_if_contested(
+    candidate: _Candidate, rivals: Sequence[_Candidate], reason: str
+) -> _Candidate:
+    """The candidate, or a hold when its rivals propose different taxa."""
+    if len({c.change.taxon_id for c in rivals}) < 2:
+        return candidate
+    names = ", ".join(dict.fromkeys(c.change.taxon_name for c in rivals))
+    return replace(candidate, kind=KIND_HOLD, action=None, reason=f"{reason}: {names}")
+
+
+def _name_labels(observation: StudyObservation) -> list[str]:
+    """The values of NAME_FIELDS, in that order; the first two are curated."""
+    return [
+        observation.provisional_species_name,
+        observation.species_name_override,
+        observation.barcode_inferred_name,
+    ]
 
 
 def _file_candidate(candidate: _Candidate, plans: NameChangePlans) -> None:
@@ -369,11 +402,7 @@ def _classify(
     if _opted_out_of_community_taxon(raw):
         return KIND_HOLD, None, "The observer opted out of the community taxon."
 
-    labels = [
-        observation.provisional_species_name,
-        observation.species_name_override,
-        observation.barcode_inferred_name,
-    ]
+    labels = _name_labels(observation)
     named_here = any(normalize_name(v) in wanted for v in labels if v)
     named_elsewhere = [v for v in labels if v and normalize_name(v) not in wanted]
     # Provisional Species Name and Species Name Override are set by people;

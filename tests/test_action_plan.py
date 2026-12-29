@@ -14,6 +14,7 @@ from observation_workbench.services.action_plan import (
     ActionPlanError,
     EmptyActionPlanError,
     PlannedAction,
+    contains_planned_comment,
     evaluate_planned_action,
     load_action_plan,
     parse_action_plan,
@@ -147,6 +148,21 @@ class ParseActionPlanTests(unittest.TestCase):
         # Blank trailing cells, as spreadsheets write them, are harmless.
         padded = parse_action_plan(header + "5,10,Aus bus,fine,,\n")
         self.assertEqual(padded.actions[0].comment, "fine")
+
+    def test_repeated_and_unnamed_columns_are_reported(self):
+        with self.assertRaisesRegex(
+            ActionPlanError, "comment column appears more than once"
+        ):
+            parse_action_plan(
+                "observation_id,action,comment,Comment\n1,comment,Intended,Other\n"
+            )
+        with self.assertRaisesRegex(ActionPlanError, "Line 2: .*has no name"):
+            parse_action_plan("observation_id,action,comment,\n1,comment,Hi,stray\n")
+        # Spreadsheets export empty trailing columns; those lose nothing.
+        plan = parse_action_plan("observation_id,action,comment,,\n1,comment,Hi,,\n")
+        self.assertEqual(plan.actions[0].comment, "Hi")
+        self.assertEqual(plan.position_of(1), 1)
+        self.assertIsNone(plan.action_for(2))
 
     def test_unclosed_quote_is_an_error_naming_the_row_it_starts_on(self):
         header = "observation_id,taxon_id,taxon_name,comment\n"
@@ -314,6 +330,21 @@ class EvaluatePlannedActionTests(unittest.TestCase):
             ME,
         )
         self.assertTrue(hidden.ready)
+
+    def test_planned_comment_is_recognized_with_edits_but_not_inside_a_sentence(self):
+        for body, planned, expected in (
+            ("Please update.", "Please update.", True),
+            ("Hi Bob, please update. Thanks!", "Please update.", True),
+            ("Please update\n\n@fan", "Please update", True),
+            ("@fan Please update @other", "Please update", True),
+            ("First line.\r\nSecond line.", "First line.\nSecond line.", True),
+            ("Do not send Please update. again.", "Please update.", False),
+            ("I disagree with the genus.", "agree", False),
+            ("Matches 'IN010'", "Matches 'IN01", False),
+            ("Anything", "", False),
+        ):
+            with self.subTest(body=body, planned=planned):
+                self.assertIs(contains_planned_comment(body, planned), expected)
 
     def test_comment_rows_are_done_when_nothing_is_left_to_resolve(self):
         row = PlannedAction(

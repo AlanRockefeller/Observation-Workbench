@@ -58,8 +58,8 @@ from observation_workbench.services.action_plan import (
     STATE_DONE,
     PlanEvaluation,
     PlannedAction,
+    contains_planned_comment,
     evaluate_planned_action,
-    normalize_name,
 )
 from observation_workbench.services.codex_identification import (
     CodexCancellation,
@@ -2304,6 +2304,16 @@ class IdentifyWindow(QMainWindow):
         if self._closed or not self._session.items:
             return
         observation_id = self._current_observation().obs_id
+        self._discard_detail_reads(observation_id)
+        self._start_detail_request(
+            [observation_id],
+            explicit=True,
+            operation=f"Refresh observation {observation_id}",
+        )
+        self._derive_network_status()
+
+    def _discard_detail_reads(self, observation_id: int) -> None:
+        """Ignore any read still in flight, so that a new one can be issued."""
         self._observation_refresh_versions[observation_id] = (
             self._observation_refresh_versions.get(observation_id, 0) + 1
         )
@@ -2312,12 +2322,6 @@ class IdentifyWindow(QMainWindow):
         state.automatic_attempts = 0
         state.retry_after = 0.0
         state.diagnostic = ""
-        self._start_detail_request(
-            [observation_id],
-            explicit=True,
-            operation=f"Refresh observation {observation_id}",
-        )
-        self._derive_network_status()
 
     def _retry_current_details(self) -> None:
         if self._closed or not self._session.items:
@@ -4075,12 +4079,27 @@ class IdentifyWindow(QMainWindow):
         """True when a journal row posts what this plan row would post."""
         if action.action == ACTION_COMMENT:
             # The posted body may add @mentions, or edits, around the text.
-            return journaled.action_type == "comment" and normalize_name(
-                action.comment
-            ) in normalize_name(journaled.payload_body)
+            return journaled.action_type == "comment" and contains_planned_comment(
+                journaled.payload_body, action.comment
+            )
         return (
             journaled.action_type == "identification"
             and journaled.taxon_id == action.taxon_id
+        )
+
+    def _posts_plan_row(self, observation_id: int, action: dict) -> bool:
+        """True for this account's action on a plan row, whoever submitted it.
+
+        Covers rows submitted in an earlier session or another window, which
+        ``_plan_submitted`` doesn't list.
+        """
+        planned = self._action_plan.action_for(observation_id)
+        if planned is None:
+            return False
+        journaled = present_identify_action(action)
+        return (
+            journaled.account_login.strip().casefold() == self._plan_login().casefold()
+            and self._journal_action_is_plan_row(journaled, planned)
         )
 
     def _plan_row_unfinished(self, observation: StudyObservation) -> bool:
@@ -4112,16 +4131,19 @@ class IdentifyWindow(QMainWindow):
             return
         observation_id = _coerce_int(action.get("observation_id"))
         state = str(action.get("state") or "")
-        if (
-            observation_id is not None
-            and self._plan_submitted.get(observation_id)
-            == _coerce_int(action.get("local_action_id"))
-            and state in _PLAN_RELEASED_STATES
-        ):
-            del self._plan_submitted[observation_id]
-            if state == "tracking_cancelled":
-                # It may have reached iNaturalist, so the details held can't
-                # show whether the row is still needed. Read them again.
+        if observation_id is not None and state in _PLAN_RELEASED_STATES:
+            recorded = self._plan_submitted.get(observation_id) == _coerce_int(
+                action.get("local_action_id")
+            )
+            if recorded:
+                del self._plan_submitted[observation_id]
+            if state == "tracking_cancelled" and (
+                recorded or self._posts_plan_row(observation_id, action)
+            ):
+                # It may have reached iNaturalist, so neither the details held
+                # nor a read that began earlier can show whether the row is
+                # still needed. Read them again.
+                self._discard_detail_reads(observation_id)
                 self._detail_loaded_at.pop(observation_id, None)
                 if (
                     self._session.items

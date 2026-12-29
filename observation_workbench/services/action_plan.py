@@ -33,6 +33,7 @@ import csv
 import io
 import re
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Optional, Sequence
 
@@ -85,9 +86,10 @@ def read_csv_rows(text: str) -> tuple[list[str], list[CsvRow], list[str]]:
     """Read a header-row CSV as (casefolded headers, non-blank rows, problems).
 
     Stricter than csv.DictReader, which silently drops cells beyond the header
-    (an unquoted comma in a comment) and accepts a quote that is never closed
-    (every later row then becomes part of one cell). Either would post text
-    its author didn't write.
+    (an unquoted comma in a comment), keeps only the last of two columns with
+    the same name, and accepts a quote that is never closed (every later row
+    then becomes part of one cell). Any of these would post something its
+    author didn't write.
     """
     reader = csv.reader(io.StringIO(text.lstrip("\ufeff"), newline=""), strict=True)
     headers: list[str] = []
@@ -96,10 +98,20 @@ def read_csv_rows(text: str) -> tuple[list[str], list[CsvRow], list[str]]:
     line = 1
     try:
         headers = [cell.strip().casefold() for cell in next(reader, [])]
+        named = [header for header in headers if header]
+        for header in dict.fromkeys(named):
+            if named.count(header) > 1:
+                problems.append(
+                    f"Line {line}: the {header} column appears more than once."
+                )
         line = reader.line_num + 1
         for raw in reader:
             cells = [cell.strip() for cell in raw]
-            if any(cells[len(headers) :]):
+            if any(cell and not header for header, cell in zip(headers, cells)):
+                problems.append(
+                    f"Line {line}: a cell with text is in a column that has no name."
+                )
+            elif any(cells[len(headers) :]):
                 problems.append(
                     f"Line {line}: more cells than the header has columns; put "
                     "double quotes around text that contains commas."
@@ -146,18 +158,18 @@ class ActionPlan:
     def observation_ids(self) -> tuple[int, ...]:
         return tuple(action.observation_id for action in self.actions)
 
+    @cached_property
+    def _positions(self) -> dict[int, int]:
+        """Observation ID to 1-based row; parsing allows one row for each."""
+        return {a.observation_id: i for i, a in enumerate(self.actions, start=1)}
+
     def action_for(self, observation_id: int) -> Optional[PlannedAction]:
-        for action in self.actions:
-            if action.observation_id == int(observation_id):
-                return action
-        return None
+        position = self.position_of(observation_id)
+        return self.actions[position - 1] if position else None
 
     def position_of(self, observation_id: int) -> int:
         """1-based row position of an observation in the plan, or 0."""
-        for index, action in enumerate(self.actions, start=1):
-            if action.observation_id == int(observation_id):
-                return index
-        return 0
+        return self._positions.get(int(observation_id), 0)
 
 
 @dataclass(frozen=True)
@@ -448,16 +460,40 @@ def _identification_warnings(
 
 
 def _already_commented(observation: StudyObservation, login: str, comment: str) -> bool:
-    wanted = normalize_name(comment)
-    if not wanted:
-        return False
     login_key = (login or "").casefold()
     return any(
         not existing.hidden
         and (existing.user_login or "").casefold() == login_key
-        and wanted in normalize_name(existing.body)
+        and contains_planned_comment(existing.body, comment)
         for existing in observation.comments
     )
+
+
+def contains_planned_comment(body: str, comment: str) -> bool:
+    """True when a posted body carries a plan row's comment.
+
+    The reviewer can add @mentions, a greeting or a closing remark before
+    submitting, so the whole body needn't match: treating an edited comment
+    as missing would offer it for posting a second time. The planned text has
+    to stand as its own sentence, though, not sit in the middle of another.
+    """
+    wanted = _fold_quotes(comment).split()
+    if not wanted:
+        return False
+    text = _fold_quotes(body)
+    pattern = r"\s+".join(re.escape(word) for word in wanted)
+    for match in re.finditer(pattern, text):
+        before = text[: match.start()].rstrip(" \t")
+        after = text[match.end() :].lstrip(" \t")
+        starts = (
+            not before
+            or before[-1] in "\n.!?:;,…)-–—"
+            or before.split()[-1].startswith("@")
+        )
+        ends = not after or after[0] in "\n.!?:;,…(@-–—" or match[0][-1] in ".!?…"
+        if starts and ends:
+            return True
+    return False
 
 
 def _parse_row(row: Mapping[str, str], line: int) -> PlannedAction:
@@ -519,4 +555,8 @@ def _ancestry_ids(ancestry: str) -> set[int]:
 
 def normalize_name(text: str) -> str:
     """Case-, space- and quote-insensitive form for comparing names."""
-    return " ".join((text or "").replace("‘", "'").replace("’", "'").casefold().split())
+    return " ".join(_fold_quotes(text).split())
+
+
+def _fold_quotes(text: str) -> str:
+    return (text or "").replace("‘", "'").replace("’", "'").casefold()

@@ -319,6 +319,7 @@ identifications of the taxon, and writes four files:
 - **`hold.csv`:** observations for you to look at yourself, with the reason. These are:
   - observations whose fields or sequence point elsewhere, including where Provisional Species
     Name and Species Name Override disagree;
+  - observations that fit more than one of the name changes equally well;
   - Research Grade observations that a photo-only vote would demote;
   - observers who opted out of community ID, for that observation or their whole account;
   - your `hold` list.

@@ -11,8 +11,8 @@ PySide6 desktop app for studying and identifying iNaturalist observations.
   - `test_observation_url_queries …test_loader_fetches_observations_for_url_mode`
 
 ## Linting
-- There's no ruff config in the repo. `build-release.sh` runs
-  `python -m ruff check observation_workbench/ main.py`.
+- There's no ruff config in the repo, and nothing runs ruff for you: neither
+  `build-release.sh` nor the release workflow lints.
 - The home ruff config is much stricter, so use `uvx ruff check --isolated` on
   the files you touched and compare with the same files on `main`.
 

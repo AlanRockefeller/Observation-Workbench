@@ -69,60 +69,49 @@ class RecoveryNotice:
 
 
 def pending_items(rows: Iterable[Mapping]) -> list[PendingItem]:
-    """Group unfinished rows, folding queued retries into their source row.
+    """List unfinished rows, folding every queued retry of a write into one item.
 
-    An uncertain row is settled once any retry of it is confirmed (the desired
-    result is on iNaturalist either way), so it is left out.
+    A row and all its linked retries, however they branch, are attempts at the
+    same write. Once any of them is confirmed the result is on iNaturalist, so
+    the whole group is left out; until then at most one retry is offered.
     """
-    actions = [present_identify_action(row) for row in rows]
-    by_id = {action.local_action_id: action for action in actions}
-    children: dict[int, list[IdentifyActionPresentation]] = {}
-    for action in actions:
-        if action.parent_action_id is not None:
-            children.setdefault(action.parent_action_id, []).append(action)
-
-    def descendants(action_id: int) -> list[IdentifyActionPresentation]:
-        found: list[IdentifyActionPresentation] = []
-        stack = list(children.get(action_id, ()))
-        seen: set[int] = set()
-        while stack:
-            child = stack.pop()
-            if child.local_action_id in seen:
-                continue
-            seen.add(child.local_action_id)
-            found.append(child)
-            stack.extend(children.get(child.local_action_id, ()))
-        return found
-
     items: list[PendingItem] = []
-    folded: set[int] = set()
-    for action in actions:
-        if action.state not in _LISTED_STATES or action.local_action_id in folded:
+    for attempts in _attempts_by_write([present_identify_action(row) for row in rows]):
+        if any(action.state == "confirmed" for action in attempts):
             continue
-        parent = by_id.get(action.parent_action_id or -1)
-        if (
-            action.state == "queued"
-            and parent is not None
-            and parent.state in UNCERTAIN_STATES
-        ):
-            continue  # shown with its source row
-        retry = None
-        extra_retries = 0
-        if action.state in UNCERTAIN_STATES:
-            later = descendants(action.local_action_id)
-            if any(child.state == "confirmed" for child in later):
-                continue
-            queued = sorted(
-                (c for c in later if c.state == "queued"),
-                key=lambda c: c.local_action_id,
-            )
-            if queued:
-                retry = queued[0]
-                extra_retries = len(queued) - 1
-                folded.update(c.local_action_id for c in queued)
-        items.append(PendingItem(action, retry, extra_retries))
+        queued = [action for action in attempts if action.state == "queued"]
+        uncertain = [action for action in attempts if action.state in UNCERTAIN_STATES]
+        # The one entry that carries the queued retries.
+        holder = next(iter(uncertain or queued), None)
+        for action in attempts:
+            if action is holder:
+                items.append(
+                    PendingItem(
+                        action,
+                        retry=queued[0] if uncertain and queued else None,
+                        extra_retries=max(0, len(queued) - 1),
+                    )
+                )
+            elif action.state in _LISTED_STATES and action.state != "queued":
+                items.append(PendingItem(action))
     items.sort(key=lambda item: (item.action.created_at or 0, item.action.local_action_id))
     return items
+
+
+def _attempts_by_write(
+    actions: list[IdentifyActionPresentation],
+) -> list[list[IdentifyActionPresentation]]:
+    """Group actions with all their linked retries, oldest first in each group."""
+    parents = {action.local_action_id: action.parent_action_id for action in actions}
+    groups: dict[int, list[IdentifyActionPresentation]] = {}
+    for action in sorted(actions, key=lambda a: a.local_action_id):
+        root = action.local_action_id
+        seen = {root}
+        while (parent := parents.get(root)) is not None and parent not in seen:
+            root = parent
+            seen.add(root)
+        groups.setdefault(root, []).append(action)
+    return list(groups.values())
 
 
 def rows_to_check(rows: Iterable[Mapping], login: str) -> list[int]:
@@ -223,7 +212,7 @@ def _status(item: PendingItem, checked: set[int]) -> str:
     state = action.state
     error = f" ({action.error_summary})" if action.error_summary else ""
     if state == "queued":
-        return "waiting to be sent."
+        return "waiting to be sent." + _extra_retries_text(item)
     if state == "failed_retryable":
         return f"failed{error} and can be sent again."
     if state == "failed_terminal":
@@ -243,11 +232,15 @@ def _status(item: PendingItem, checked: set[int]) -> str:
         if action.local_action_id in checked:
             status += " Checking iNaturalist didn't settle it."
     if item.queued is not None:
-        status += " A retry is ready to send."
-        if item.extra_retries:
-            count = item.extra_retries
-            status += (
-                f" {count} more {'retry stays' if count == 1 else 'retries stay'} "
-                "paused so it isn't posted twice; cancel in Show details…."
-            )
+        status += " A retry is ready to send." + _extra_retries_text(item)
     return status
+
+
+def _extra_retries_text(item: PendingItem) -> str:
+    count = item.extra_retries
+    if not count:
+        return ""
+    return (
+        f" {count} more {'retry stays' if count == 1 else 'retries stay'} "
+        "paused so it isn't posted twice; cancel in Show details…."
+    )
