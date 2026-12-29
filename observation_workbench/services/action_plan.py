@@ -560,7 +560,14 @@ def normalize_name(text: str) -> str:
 
 def _trim_spaces(text: str) -> str:
     """Strip every kind of space (non-breaking too) but keep line breaks."""
-    return re.sub(r"^[^\S\n]+|[^\S\n]+\Z", "", text)
+    # Scanned from each end: a trailing-space regex retries at every position
+    # of a long run of spaces inside the text.
+    start, end = 0, len(text)
+    while start < end and text[start].isspace() and text[start] != "\n":
+        start += 1
+    while end > start and text[end - 1].isspace() and text[end - 1] != "\n":
+        end -= 1
+    return text[start:end]
 
 
 def _fold_quotes(text: str) -> str:

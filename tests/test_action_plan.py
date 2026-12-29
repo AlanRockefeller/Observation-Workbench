@@ -1,4 +1,5 @@
 import tempfile
+import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -347,6 +348,12 @@ class EvaluatePlannedActionTests(unittest.TestCase):
         ):
             with self.subTest(body=body, planned=planned):
                 self.assertIs(contains_planned_comment(body, planned), expected)
+
+    def test_long_run_of_spaces_in_a_comment_is_matched_quickly(self):
+        body = "Please update.\n" + " " * 40_000 + "Thanks!"
+        started = time.perf_counter()
+        self.assertTrue(contains_planned_comment(body, "Please update."))
+        self.assertLess(time.perf_counter() - started, 1.0)
 
     def test_comment_rows_are_done_when_nothing_is_left_to_resolve(self):
         row = PlannedAction(
