@@ -978,12 +978,19 @@ class IdentifyWindow(QMainWindow):
             and 0 <= self._observation_index < len(self._session.items)
             and not self._is_index_visible(self._observation_index)
         ):
-            # Shown only because nothing unreviewed remains (initial-index
-            # fallback, or the last unreviewed one was just reviewed).
-            marker += (
-                " · <i>already reviewed — no unreviewed observations left; "
-                "tick Show reviewed to browse</i>"
-            )
+            # Usually shown only because nothing unreviewed remains
+            # (initial-index fallback, or the last unreviewed one was just
+            # reviewed). A submitted plan row can also stay on screen while
+            # others still need work, so don't claim the queue is finished.
+            if any(
+                self._is_index_visible(i) for i in range(len(self._session.items))
+            ):
+                marker += " · <i>already reviewed</i>"
+            else:
+                marker += (
+                    " · <i>already reviewed — no unreviewed observations left; "
+                    "tick Show reviewed to browse</i>"
+                )
         self._header.setText(
             f"{html.escape(taxon)}{marker} · {_quality_grade_html(observation.quality_grade)} · "
             f"{self._observation_index + 1} / {len(self._session.items)} · #{observation.obs_id}"

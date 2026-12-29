@@ -59,6 +59,17 @@ class RecoveryNoticeTests(unittest.TestCase):
         self.assertIn("posts a duplicate", notice.text)
         self.assertNotIn("secret remark", notice.text)
 
+    def test_withdrawal_retry_is_safe_to_send_again(self):
+        payload = {"taxon_id": 1725941, "identification_uuid": "x"}
+        rows = [
+            row(7, "ambiguous", "withdraw_identification", payload=payload),
+            row(8, "queued", "withdraw_identification", parent=7, payload=payload),
+        ]
+        notice = build_recovery_notice(rows, login=ME, signed_in=True)
+        self.assertIn("Withdraw identification of taxon #1725941", notice.text)
+        self.assertIn("Send now is safe", notice.text)
+        self.assertNotIn("duplicate", notice.text)
+
     def test_second_retry_of_the_same_write_is_counted_out_and_left_paused(self):
         payload = {"body": "hello"}
         rows = [

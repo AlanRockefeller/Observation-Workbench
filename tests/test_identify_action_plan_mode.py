@@ -352,6 +352,29 @@ class IdentifyActionPlanModeTests(unittest.TestCase):
         window.move_observation(-1)
         self.assertEqual(window._current_observation().obs_id, 1)
 
+    def test_header_does_not_claim_the_queue_is_done_while_rows_remain(self):
+        window = self.make_window(
+            [obs(1, ident("a", DECASTES)), obs(2, ident("b", DECASTES))],
+            [
+                PlannedAction(1, "identify", 4, "Lyophyllum elephantinum"),
+                PlannedAction(2, "identify", 4, "Lyophyllum elephantinum"),
+            ],
+        )
+        window._is_observation_reviewed = lambda _o: True
+        window._plan_submitted[1] = 10
+        window._action_manager.actions_for_observation.side_effect = lambda i: (
+            [journal(10, "queued", taxon_id=4)] if i == 1 else []
+        )
+        window._update_header()
+        self.assertIn("already reviewed", window._header.text())
+        self.assertNotIn("no unreviewed observations left", window._header.text())
+        window._plan_submitted[2] = 11
+        window._action_manager.actions_for_observation.side_effect = lambda i: [
+            journal(9 + i, "queued", taxon_id=4)
+        ]
+        window._update_header()
+        self.assertIn("no unreviewed observations left", window._header.text())
+
     def test_rejected_or_cancelled_row_can_be_posted_again(self):
         for state in ("failed_terminal", "cancelled"):
             with self.subTest(state):
