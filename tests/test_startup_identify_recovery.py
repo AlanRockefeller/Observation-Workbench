@@ -154,7 +154,10 @@ class StartupRecoveryTests(unittest.TestCase):
 
 
 class ConfirmedRefreshRestartTests(unittest.TestCase):
-    def test_read_that_began_before_tracking_stopped_is_ignored(self):
+    RECORD = {"results": [{"id": 1, "user": {"login": "x"}}]}
+
+    def make_window(self):
+        """A stand-in main window, the reads it starts, and its Identify window."""
         started = []
         window = SimpleNamespace(
             _closing=False,
@@ -181,20 +184,36 @@ class ConfirmedRefreshRestartTests(unittest.TestCase):
         ):
             setattr(window, name, getattr(MainWindow, name).__get__(window))
         (identify,) = window._identify_windows
+        return window, started, identify
+
+    def test_read_that_began_before_tracking_stopped_is_ignored(self):
+        window, started, identify = self.make_window()
         window._request_confirmed_observation_refresh(1, "")
         window._identify_actions_changed(row(9, "confirmed"))
         self.assertEqual(len(started), 1)
         window._identify_actions_changed(row(9, "tracking_cancelled"))
         self.assertEqual(len(started), 2)
-        record = {"results": [{"id": 1, "user": {"login": "x"}}]}
-        started[0].signals.loaded.emit(record)
+        started[0].signals.loaded.emit(self.RECORD)
         identify.apply_confirmed_observation_refresh.assert_not_called()
-        started[1].signals.loaded.emit(record)
+        started[1].signals.loaded.emit(self.RECORD)
         identify.apply_confirmed_observation_refresh.assert_called_once()
         self.assertEqual(window._identify_refresh_in_flight, {})
         # Nothing in flight: stopping tracking starts no read of its own.
         window._identify_actions_changed(row(9, "tracking_cancelled"))
         self.assertEqual(len(started), 2)
+
+    def test_late_read_does_not_pass_for_a_newer_one_of_the_same_observation(self):
+        window, started, identify = self.make_window()
+        window._request_confirmed_observation_refresh(1, "")
+        window._identify_actions_changed(row(9, "tracking_cancelled"))
+        started[1].signals.loaded.emit(self.RECORD)
+        identify.apply_confirmed_observation_refresh.assert_called_once()
+        # A later confirmation reads again; only now does the first read return.
+        window._request_confirmed_observation_refresh(1, "")
+        started[0].signals.loaded.emit(self.RECORD)
+        identify.apply_confirmed_observation_refresh.assert_called_once()
+        started[2].signals.loaded.emit(self.RECORD)
+        self.assertEqual(identify.apply_confirmed_observation_refresh.call_count, 2)
 
 
 if __name__ == "__main__":

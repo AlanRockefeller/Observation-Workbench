@@ -211,13 +211,13 @@ class _ConfirmedRefreshSignals(QObject):
     failed = Signal(object)
 
 
-@dataclass(frozen=True)
+# Compared by identity: two reads of one observation carry the same values, and a
+# late result must not pass for the read that replaced it.
+@dataclass(frozen=True, eq=False)
 class _ConfirmedRefreshRequest:
     observation_id: int
     observation_uuid: str
     auth_generation: int
-    # Raised when a read is started over, so the first one's result is ignored.
-    restarts: int = 0
 
 
 class _ConfirmedRefreshWorker(QRunnable):
@@ -2544,9 +2544,7 @@ class MainWindow(QMainWindow):
         if started is None:
             return
         latest = self._identify_refresh_pending.pop(observation_id, started)
-        self._start_confirmed_observation_refresh(
-            replace(latest, restarts=started.restarts + 1)
-        )
+        self._start_confirmed_observation_refresh(replace(latest))
 
     def _confirmed_observation_refresh_loaded(
         self,
@@ -2620,7 +2618,7 @@ class MainWindow(QMainWindow):
     ) -> tuple[bool, _ConfirmedRefreshRequest | None]:
         """Retire exactly this in-flight read and obtain one coalesced rerun."""
         self._identify_refresh_live_signals.discard(signals)
-        if self._identify_refresh_in_flight.get(request.observation_id) != request:
+        if self._identify_refresh_in_flight.get(request.observation_id) is not request:
             return False, None
         self._identify_refresh_in_flight.pop(request.observation_id, None)
         if (
