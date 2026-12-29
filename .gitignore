@@ -7,13 +7,17 @@ inat.api.txt
 users_not_to_tag.txt
 
 # AI / assistant tooling
-.claude/
+.claude/settings.local.json
+# Shared with the repo despite ~/.gitignore_global: project notes for Claude
+# and the paper-to-plan skill. Personal settings above stay ignored.
+!CLAUDE.md
+!.claude/
+!.claude/skills/**/SKILL.md
 .ai/
 .agents/
 .codex
 .codex/
 AGENTS.md
-CLAUDE.md
 GEMINI.md
 WARP.md
 ai.query

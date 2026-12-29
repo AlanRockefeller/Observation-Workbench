@@ -172,6 +172,15 @@ for the current account. An identification you post appears immediately in the h
 optimistic placeholder. Real data replaces it once a confirmed refresh comes back, and it is
 reverted with a notice if the write definitely failed or came back ambiguous.
 
+If an action didn't finish (for example, the app closed while it was being sent), it stays
+paused when the app next starts. At startup the app first checks iNaturalist (read-only) for
+any whose outcome is uncertain, and quietly clears those that did go through. If anything is
+left, one message lists each action in plain words: what it was, which observation, what
+happened, and whether sending it again is harmless. Reviewed, favorite and Captive/Cultivated
+changes are harmless; an identification or comment could be posted twice. Nothing is sent
+unless you press **Send now**, which sends only the actions the message counts; **Not now**
+leaves everything paused until the next start.
+
 Two menu items appear only when they are actually needed:
 
 - **Pending Identify actions...** lists unresolved journal rows. Opening it never resumes them.
@@ -196,6 +205,7 @@ The status bar shows network health, a **Details...** button for recent failures
 | `X`                        | Change your Captive/Cultivated Data Quality vote                             |
 | `V`                        | Ask MycoMap Vision and advance                                                |
 | `C`                        | Ask Codex to identify the organism and advance                               |
+| `P`                        | Action plan only: open the planned Add ID or Comment, pre-filled             |
 | `Z`                        | Toggle fit / 1:1                                                             |
 | `Alt`/`Cmd` + `↑` / `↓`    | Adjust brightness                                                            |
 | `?`                        | Show this help                                                               |
@@ -224,6 +234,94 @@ for (such as a stem base or gill edge). Codex then revises the identification an
 the default comment using those records and crops. Later chat turns keep the six
 most recent close-ups attached; older ones are named in the transcript, and Codex can
 ask for them again on the next Refine ID.
+
+### Action plans: reviewed batch identifications
+
+An action plan is a CSV list of identifications and comments to post, for example the
+votes a published name change needs. Open one with **Action → Work through an action
+plan…**, or with the button of the same name on the Identify start screen. The plan's observations load in the plan's order with
+full-size photos, and a banner above the photo shows the planned action for each one.
+
+Nothing is posted automatically. **P** (or **Review and post…**) opens the normal
+Add ID or Comment dialog pre-filled with the planned taxon, comment and tags. Check the
+photos and the text, then press **Submit** (or **Cancel**). There is no "apply all".
+The posts go through the same journal as any other Identify write.
+
+Before opening the dialog, the window re-reads the observation if its details are more
+than five minutes old. It then re-checks the row against what is on iNaturalist now:
+
+- It says **Nothing to post** if the observation is already Research Grade at the target,
+  you already have that ID, you already posted that comment, or a comment row that tags
+  people has nobody left to tag.
+- It ticks the explicit-disagreement box only when the target is an ancestor of the
+  current taxon.
+- It warns you when your ID would knock a Research Grade observation back to Needs ID,
+  when nobody else has the target yet, or when your ID replaces one of your own.
+
+Rows that still have something to post are shown even if you have already reviewed the
+observation. Reviewed observations with nothing left to post are skipped unless you tick
+**Show reviewed**. If a submitted row is cancelled or iNaturalist rejects it, you can post
+it from the plan again.
+
+When the plan's taxa are loaded, each is checked against iNaturalist. A plan whose
+`taxon_id` is missing, inactive, or doesn't match its `taxon_name` is refused.
+
+| Column           | Meaning                                                                       |
+| ---------------- | ----------------------------------------------------------------------------- |
+| `observation_id` | Number or observation link (required)                                         |
+| `action`         | `identify` (default) or `comment`                                             |
+| `taxon_id`       | iNaturalist taxon number; required for `identify`                             |
+| `taxon_name`     | Must match the taxon's current name; required for `identify`                  |
+| `comment`        | Identification remark or comment text; required for `comment`                 |
+| `tag_others`     | `yes` adds @mentions of identifiers whose current ID conflicts with the taxon |
+| `note`           | Shown in the banner for your own reference; never posted                      |
+
+Tagging follows **Not tagging certain users** and never tags you.
+
+#### Building plans for a name change
+
+`tools/plan_from_name_changes.py` writes plans for a list of name changes, for example
+the new combinations in a paper:
+
+```bash
+.venv/bin/python tools/plan_from_name_changes.py name_changes.csv plans/ --login YOUR_LOGIN
+```
+
+Each row of `name_changes.csv` gives one new name and has these columns:
+
+- `taxon_id` and `taxon_name`: the new name.
+- `field_values`: the field values that tie an observation to the name, separated by `|`.
+  These are values of Provisional Species Name, Species Name Override or Barcode Inferred
+  Species or Name, such as the temporary code or the basionym. Matches are exact apart
+  from case, spacing and quote style.
+- `comment`: the comment for sequence-backed IDs.
+- `followup_comment`: the comment used where your ID is already present.
+- `tag_others`: `no` plans both IDs and follow-up comments without @mentions.
+- `photo_ids`: `no` for taxa that can't be told apart from photos.
+- `hold`: `number:reason` entries for observations to leave alone. They stay out of every
+  plan, whichever row lists them.
+
+Put double quotes around any cell that contains a comma. An observation that matches several
+rows is planned for the name its fields support, whatever the order of the rows.
+
+The script only reads public data. It finds observations through those fields and through
+identifications of the taxon, and writes four files:
+
+- **`plan_sequence_backed.csv`:** observations whose fields support the change.
+  - Each gets an ID with the comment, or, if your ID is already there, a comment tagging
+    whoever holds the observation back.
+- **`plan_sequence_backed_demotes.csv`:** the same as `plan_sequence_backed.csv`, for
+  observations that are Research Grade as another taxon now.
+  - Your ID drops these to Needs ID until the tagged identifiers update.
+- **`plan_unsequenced.csv`:** observations someone has identified as the taxon, with no
+  sequence or name field.
+  - Plain IDs, to judge from the photos.
+- **`hold.csv`:** observations for you to look at yourself, with the reason. These are:
+  - observations whose fields or sequence point elsewhere, including where Provisional Species
+    Name and Species Name Override disagree;
+  - Research Grade observations that a photo-only vote would demote;
+  - observers who opted out of community ID, for that observation or their whole account;
+  - your `hold` list.
 
 ## Authenticated Identification
 

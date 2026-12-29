@@ -53,6 +53,14 @@ from observation_workbench.api.client import INatClient
 from observation_workbench.api.mycomap_vision import MycomapVisionClient
 from observation_workbench.api.parsers import parse_observation
 from observation_workbench.models import StudyObservation, StudyTaxon
+from observation_workbench.services.action_plan import (
+    ACTION_COMMENT,
+    STATE_DONE,
+    PlanEvaluation,
+    PlannedAction,
+    evaluate_planned_action,
+    normalize_name,
+)
 from observation_workbench.services.codex_identification import (
     CodexCancellation,
     CodexIdentificationConversation,
@@ -65,6 +73,7 @@ from observation_workbench.services.codex_identification import (
     refine_with_codex,
 )
 from observation_workbench.services.identify_action_presentation import (
+    IdentifyActionPresentation,
     compact_observation_action_text,
     describe_cancelled_conflicting_actions,
     describe_cancelled_opposite_actions,
@@ -102,6 +111,14 @@ from observation_workbench.ui.identify_comment_dialog import IdentifyCommentDial
 from observation_workbench.ui.identify_favorite_dialog import IdentifyFavoriteDialog
 from observation_workbench.ui.identify_info_tab import IdentifyInfoTab
 from observation_workbench.ui.identify_photo_panel import IdentifyPhotoPanel
+from observation_workbench.ui.identify_plan_banner import (
+    KIND_DONE,
+    KIND_NOT_PLANNED,
+    KIND_READY,
+    KIND_SUBMITTED,
+    KIND_WAITING,
+    IdentifyPlanBanner,
+)
 from observation_workbench.ui.identify_read_error import (
     format_read_failure,
     show_safe_read_failure,
@@ -138,6 +155,10 @@ _OPTIMISTIC_REVERT_STATES = frozenset(
 _REVIEWED_BLOCKING_STATES = frozenset(
     {"queued", "submitting", "submitted_unverified", "failed_retryable", "ambiguous"}
 )
+# A plan row whose action ended in one of these can be posted from the plan again.
+_PLAN_RELEASED_STATES = frozenset(
+    {"failed_terminal", "cancelled", "tracking_cancelled"}
+)
 _REVIEWED_HIDDEN_STATES = _REVIEWED_BLOCKING_STATES - {"failed_retryable"}
 
 _DETAIL_RETRY_COOLDOWN_SECONDS = 45.0
@@ -145,6 +166,18 @@ _THUMBNAIL_EDGE = 64
 _MAX_THUMBNAIL_ICONS = 600
 _MISSING_DETAIL_RETRY_COOLDOWN_SECONDS = 90.0
 _MAX_AUTOMATIC_DETAIL_ATTEMPTS = 2
+
+
+# A plan row is judged against details at most this old; older ones are
+# re-read before the pre-filled dialog opens.
+PLAN_DETAIL_MAX_AGE_SECONDS = 300.0
+# Plan mode reads details for this many observations ahead, in one batched
+# request once this many are due (or as soon as the current or next one is),
+# so P rarely waits on the network and each move doesn't cost its own read.
+PLAN_LOOKAHEAD = 10
+PLAN_LOOKAHEAD_BATCH = 5
+# Plan sessions move quickly, so photos are fetched at least this far ahead.
+PLAN_MIN_PHOTO_RADIUS = 6
 
 
 class _PhaseTimer:
@@ -572,8 +605,21 @@ class IdentifyWindow(QMainWindow):
         self._codex_dialog: CodexIdentificationDialog | None = None
         self._codex_live_signals: set[_CodexIdentificationSignals] = set()
         self._codex_cancelled = CodexCancellation()
+        # Action-plan mode (session opened from a plan file); see
+        # services/action_plan.py. Every write still goes through Add ID or
+        # Comment and needs the user's Submit.
+        self._action_plan = session.action_plan
+        self._detail_loaded_at: dict[int, float] = {}
+        self._plan_submitted: dict[int, int] = {}
+        self._plan_open_after_refresh: int | None = None
+        self._plan_dialog_observation: int | None = None
+        self._plan_prefill: tuple[str, tuple] | None = None
 
-        self.setWindowTitle("iNaturalist Identify")
+        self.setWindowTitle(
+            f"iNaturalist Identify — action plan “{self._action_plan.name}”"
+            if self._action_plan is not None
+            else "iNaturalist Identify"
+        )
         # Fungal names for instant Add ID suggestions; loads/refreshes off-thread.
         self._local_taxonomy = shared_local_taxonomy(settings.cache_dir)
         self._local_taxonomy.ensure_started()
@@ -640,6 +686,11 @@ class IdentifyWindow(QMainWindow):
         self._show_reviewed_checkbox.toggled.connect(self._on_show_reviewed_toggled)
         header_row.addWidget(self._show_reviewed_checkbox, 0, Qt.AlignmentFlag.AlignTop)
         image_layout.addLayout(header_row)
+
+        self._plan_banner = IdentifyPlanBanner(self)
+        self._plan_banner.apply_requested.connect(self._apply_planned_action)
+        self._plan_banner.setVisible(self._action_plan is not None)
+        image_layout.addWidget(self._plan_banner)
 
         self._pending_actions_panel = QWidget(self)
         pending_layout = QHBoxLayout(self._pending_actions_panel)
@@ -814,7 +865,10 @@ class IdentifyWindow(QMainWindow):
             else None
         )
         self._brightness = 0
+        if self._plan_open_after_refresh != observation.obs_id:
+            self._plan_open_after_refresh = None
         self._update_header()
+        self._update_plan_banner()
         # Pending actions first, without rendering, so the Info tab is built
         # once below instead of once per call.
         self._update_pending_action_status(render_info=False)
@@ -836,11 +890,12 @@ class IdentifyWindow(QMainWindow):
         self._prefetch.prefetch_identify_position(
             self._observation_index,
             self._photo_index,
-            self._session.plan.prefetch_radius,
+            self._photo_prefetch_radius(),
             direction=direction,
         )
         self._update_selected_loading_state()
         timer.mark("prefetch")
+        self._load_plan_lookahead()
         self._load_nearby_details()
         self._derive_network_status()
         timer.mark("details")
@@ -1023,7 +1078,7 @@ class IdentifyWindow(QMainWindow):
                 self._prefetch.prefetch_identify_position(
                     self._observation_index,
                     self._photo_index,
-                    self._session.plan.prefetch_radius,
+                    self._photo_prefetch_radius(),
                     direction=self._navigation_direction,
                 )
                 self._update_selected_loading_state()
@@ -1129,7 +1184,7 @@ class IdentifyWindow(QMainWindow):
             self._prefetch.prefetch_identify_position(
                 self._observation_index,
                 self._photo_index,
-                self._session.plan.prefetch_radius,
+                self._photo_prefetch_radius(),
                 direction=self._navigation_direction,
             )
             self._load_nearby_details()
@@ -1709,10 +1764,11 @@ class IdentifyWindow(QMainWindow):
         if self._show_reviewed_checkbox.isChecked():
             return True
         observation = self._session.items[index].observation
-        return not (
-            self._is_observation_reviewed(observation)
-            or self._is_observation_locally_reviewed(observation.obs_id)
-        )
+        if self._is_observation_locally_reviewed(observation.obs_id):
+            return False
+        return not self._is_observation_reviewed(
+            observation
+        ) or self._plan_row_unfinished(observation)
 
     def _next_visible_index(self, start: int, step: int) -> int | None:
         index = start + step
@@ -1912,6 +1968,51 @@ class IdentifyWindow(QMainWindow):
             self._photo_panel.show_partial_details(photo_id)
         self._derive_network_status()
 
+    def _photo_prefetch_radius(self) -> int:
+        radius = self._session.plan.prefetch_radius
+        if self._action_plan is not None:
+            radius = max(radius, PLAN_MIN_PHOTO_RADIUS)
+        return radius
+
+    def _load_plan_lookahead(self) -> None:
+        """Batch-read details for the plan rows just ahead (plan mode only).
+
+        Rows are re-read once older than half the freshness limit, so they are
+        still fresh when reached and P can open without a blocking re-read.
+        """
+        plan = self._action_plan
+        if plan is None or self._closed or not self._session.items:
+            return
+        now = time.monotonic()
+        refresh_after = PLAN_DETAIL_MAX_AGE_SECONDS / 2
+        start = self._observation_index
+        end = min(len(self._session.items), start + PLAN_LOOKAHEAD + 1)
+        due: list[int] = []
+        for index in range(start, end):
+            observation_id = self._session.items[index].observation_id
+            if plan.action_for(observation_id) is None:
+                continue
+            state = self._detail_states.setdefault(observation_id, _DetailState())
+            if state.status == "in_flight":
+                continue
+            if state.status in {"failed", "missing"} and not self._detail_is_eligible(
+                observation_id, now
+            ):
+                continue
+            if self._plan_details_fresh(observation_id, refresh_after):
+                continue
+            due.append(observation_id)
+        if not due:
+            return
+        urgent_ids = {
+            self._session.items[index].observation_id
+            for index in range(start, min(end, start + 2))
+        }
+        if urgent_ids.intersection(due) or len(due) >= PLAN_LOOKAHEAD_BATCH:
+            self._start_detail_request(
+                due, explicit=False, operation="Load action plan details"
+            )
+
     def _load_nearby_details(self) -> None:
         if not self._session.items:
             return
@@ -2041,8 +2142,10 @@ class IdentifyWindow(QMainWindow):
             state.retry_after = 0.0
             state.automatic_attempts = 0
             state.diagnostic = ""
+            self._detail_loaded_at[observation.obs_id] = time.monotonic()
 
         now = time.monotonic()
+        missing_ids: set[int] = set()
         for observation_id in request.requested_ids - returned_ids:
             if request.version_for(
                 observation_id
@@ -2059,11 +2162,18 @@ class IdentifyWindow(QMainWindow):
                 "The detail response did not include this observation."
             )
             self._recent_failures.append(("Observation details", state.diagnostic))
+            missing_ids.add(observation_id)
 
+        if self._plan_open_after_refresh in missing_ids:
+            # As in _details_failed: don't open the dialog on a later retry.
+            self._plan_open_after_refresh = None
         timer.mark("parse")
         if current_id in returned_ids:
             self._reconcile_current_after_detail(previous_photo_id)
+            self._current_plan_details_arrived()
             timer.mark("refresh_current")
+        elif current_id in missing_ids:
+            self._update_plan_banner()
         self._derive_network_status()
         if timer.enabled:
             log.debug(
@@ -2103,6 +2213,12 @@ class IdentifyWindow(QMainWindow):
         diagnostic = self._detail_states[affected_ids[0]].diagnostic
         self._recent_failures.append((request.operation, diagnostic))
         current_id = self._current_observation().obs_id
+        if self._plan_open_after_refresh in affected_ids:
+            # The plan dialog waited for this read; don't open it later on a
+            # retry the user didn't ask to post from.
+            self._plan_open_after_refresh = None
+        if self._action_plan is not None and current_id in affected_ids:
+            self._update_plan_banner()
         self._derive_network_status()
         if request.explicit and current_id in request.requested_ids:
 
@@ -2153,7 +2269,7 @@ class IdentifyWindow(QMainWindow):
             self._prefetch.prefetch_identify_position(
                 self._observation_index,
                 self._photo_index,
-                self._session.plan.prefetch_radius,
+                self._photo_prefetch_radius(),
                 direction=self._navigation_direction,
             )
             self._update_selected_loading_state()
@@ -2163,7 +2279,7 @@ class IdentifyWindow(QMainWindow):
             self._prefetch.prefetch_identify_position(
                 self._observation_index,
                 self._photo_index,
-                self._session.plan.prefetch_radius,
+                self._photo_prefetch_radius(),
                 direction=self._navigation_direction,
             )
             self._update_selected_loading_state()
@@ -2396,6 +2512,14 @@ class IdentifyWindow(QMainWindow):
             and not bool(modifiers & Qt.KeyboardModifier.ControlModifier)
         ):
             action = self._request_mycomap_vision
+        elif (
+            key == Qt.Key.Key_P
+            and self._action_plan is not None
+            and not has_alt_or_meta
+            and not has_shift
+            and not bool(modifiers & Qt.KeyboardModifier.ControlModifier)
+        ):
+            action = self._apply_planned_action
         else:
             return False
         if execute:
@@ -2487,8 +2611,10 @@ class IdentifyWindow(QMainWindow):
         state.retry_after = 0.0
         state.automatic_attempts = 0
         state.diagnostic = ""
+        self._detail_loaded_at[observation.obs_id] = time.monotonic()
         if in_session and observation.obs_id == self._current_observation().obs_id:
             self._reconcile_current_after_detail(self._selected_photo_id)
+            self._current_plan_details_arrived()
         return True
 
     def _action_manager_changed(self, action: object) -> None:
@@ -2497,6 +2623,7 @@ class IdentifyWindow(QMainWindow):
         self._reconcile_local_reviewed_action(action)
         self._reconcile_optimistic_taxon(action)
         self._update_pending_action_status()
+        self._reconcile_plan_submission(action)
 
     def _rebuild_local_reviewed_actions(self) -> None:
         """Rebuild current-account unresolved Reviewed overlays from the journal."""
@@ -2665,6 +2792,8 @@ class IdentifyWindow(QMainWindow):
         self._identify_authentication_generation += 1
         if self._closed:
             return
+        # A P press waiting for details belonged to the previous sign-in.
+        self._plan_open_after_refresh = None
         if self._agree_operation is not None:
             self._cancel_agree_for_authentication_change()
         if self._reviewed_operation is not None:
@@ -2691,6 +2820,7 @@ class IdentifyWindow(QMainWindow):
         # Any invalidated details in the current prefetch range restart under
         # the current account, or unauthenticated after logout.
         self._load_nearby_details()
+        self._update_plan_banner()
         self._derive_network_status()
 
     def _action_entry_busy(self) -> bool:
@@ -3700,6 +3830,315 @@ class IdentifyWindow(QMainWindow):
             return None
         return numeric_id if numeric_id > 0 else None
 
+    # -- Action-plan mode ---------------------------------------------------
+
+    def _plan_login(self) -> str:
+        if self._action_manager is None:
+            return ""
+        snapshot = self._action_manager.current_authentication()
+        return snapshot.login if snapshot.authenticated else ""
+
+    def _plan_details_fresh(
+        self, observation_id: int, max_age: float | None = None
+    ) -> bool:
+        """True once this window has read the observation's full details.
+
+        The journal posts without re-reading the observation, so a plan row
+        is only judged against details this window fetched itself; ``max_age``
+        additionally bounds how old those details may be.
+        """
+        loaded_at = self._detail_loaded_at.get(observation_id)
+        state = self._detail_states.get(observation_id)
+        if loaded_at is None or state is None or state.status != "complete":
+            return False
+        return max_age is None or time.monotonic() - loaded_at <= max_age
+
+    def _plan_evaluation(self, observation, action) -> PlanEvaluation:
+        plan = self._action_plan
+        return evaluate_planned_action(
+            action,
+            observation,
+            self._plan_login(),
+            plan.taxa.get(action.taxon_id) if plan is not None else None,
+        )
+
+    def _update_plan_banner(self) -> None:
+        plan = self._action_plan
+        if plan is None or self._closed or not self._session.items:
+            return
+        observation = self._current_observation()
+        action = plan.action_for(observation.obs_id)
+        title = (
+            f"Action plan “{plan.name}” · {len(self._plan_submitted)} of "
+            f"{len(plan.actions)} submitted this session"
+        )
+        if action is None:
+            self._plan_banner.set_content(
+                title=title,
+                action="",
+                kind=KIND_NOT_PLANNED,
+                state="This observation is not in the plan; it was added to the queue separately.",
+            )
+            return
+        title = (
+            f"Action plan “{plan.name}” · row {plan.position_of(observation.obs_id)} "
+            f"of {len(plan.actions)} · {len(self._plan_submitted)} submitted this session"
+        )
+        taxon = plan.taxa.get(action.taxon_id)
+        taxon_name = taxon.name if taxon is not None else action.taxon_name
+        if action.action == ACTION_COMMENT:
+            action_text = "Comment only"
+            if action.tag_others and taxon_name:
+                action_text += f" · tags identifiers who disagree with {taxon_name}"
+        else:
+            action_text = f"Add ID: {taxon_name}"
+            if action.tag_others:
+                action_text += " · tags identifiers who disagree"
+        common = {"title": title, "action": action_text, "note": action.note}
+        if not self._plan_login():
+            self._plan_banner.set_content(
+                **common,
+                kind=KIND_WAITING,
+                state="Sign in to iNaturalist to work through this plan.",
+            )
+            return
+        if not self._plan_details_fresh(observation.obs_id):
+            detail = self._detail_states.get(observation.obs_id)
+            status = detail.status if detail is not None else ""
+            if status == "failed":
+                waiting = (
+                    "Couldn't load this observation's current identifications. "
+                    "Press P to try again."
+                )
+            elif status == "missing":
+                waiting = (
+                    "iNaturalist didn't return this observation; it may have been "
+                    "deleted or hidden. Press P to try again."
+                )
+            else:
+                waiting = (
+                    "Loading this observation's current identifications and "
+                    "comments… P waits for them, then opens the pre-filled dialog."
+                )
+            self._plan_banner.set_content(
+                **common,
+                kind=KIND_WAITING,
+                state=waiting,
+                apply_enabled=self._plan_submitted_action(observation.obs_id, action)
+                is None,
+            )
+            return
+        evaluation = self._plan_evaluation(observation, action)
+        submitted = self._plan_submitted_action(observation.obs_id, action)
+        if evaluation.state == STATE_DONE:
+            self._plan_banner.set_content(
+                **common,
+                kind=KIND_DONE,
+                state=f"Nothing to post: {evaluation.reason}",
+            )
+            return
+        if submitted is not None:
+            self._plan_banner.set_content(
+                **common,
+                kind=KIND_SUBMITTED,
+                state=(
+                    f"Submitted as local action #{submitted}. It shows here as done "
+                    "once iNaturalist confirms it; if it stalls, see pending actions."
+                ),
+                body=evaluation.body,
+            )
+            return
+        if action.action == ACTION_COMMENT:
+            state = "Ready. P opens Comment pre-filled; nothing posts until you Submit."
+        else:
+            state = (
+                "Ready. P opens Add ID pre-filled; nothing posts until you Submit. "
+                f"Explicit disagreement: {'yes' if evaluation.disagreement else 'no'}."
+            )
+        self._plan_banner.set_content(
+            **common,
+            kind=KIND_READY,
+            state=state,
+            body=evaluation.body,
+            warnings=evaluation.warnings,
+            apply_enabled=True,
+        )
+
+    def _apply_planned_action(self) -> None:
+        """Open Add ID or Comment pre-filled from the current plan row.
+
+        Never posts: the user reviews the photos and the pre-filled text and
+        presses Submit in the dialog, which journals the action as usual.
+        """
+        plan = self._action_plan
+        if plan is None or self._closed or not self._session.items:
+            return
+        observation = self._current_observation()
+        action = plan.action_for(observation.obs_id)
+        if action is None:
+            self.statusBar().showMessage("This observation is not in the action plan.", 5000)
+            return
+        if self._plan_submitted_action(observation.obs_id, action) is not None:
+            self.statusBar().showMessage(
+                "This plan row was already submitted; see Pending Identify actions.",
+                5000,
+            )
+            return
+        if not self._plan_login():
+            self.statusBar().showMessage("Sign in to iNaturalist first.", 5000)
+            return
+        if not self._plan_details_fresh(observation.obs_id, PLAN_DETAIL_MAX_AGE_SECONDS):
+            # _details_loaded calls back here for this observation. A read
+            # already in flight is newer than anything held, so wait for it
+            # rather than discarding it and queueing another.
+            self._plan_open_after_refresh = observation.obs_id
+            state = self._detail_states.get(observation.obs_id)
+            if state is None or state.status != "in_flight":
+                self._refresh_current_observation()
+            self._update_plan_banner()
+            self.statusBar().showMessage(
+                "Loading this observation before showing the planned action…", 5000
+            )
+            return
+        evaluation = self._plan_evaluation(observation, action)
+        self._update_plan_banner()
+        if not evaluation.ready:
+            self.statusBar().showMessage(f"Nothing to post: {evaluation.reason}", 6000)
+            return
+        is_comment = action.action == ACTION_COMMENT
+        can_open = self._can_open_comment() if is_comment else self._can_open_add_id()
+        if not can_open:
+            self.statusBar().showMessage(
+                "Finish or cancel the open Identify action first.", 5000
+            )
+            return
+        if is_comment:
+            self._plan_prefill = ("comment", (evaluation.body,))
+            self._open_comment()
+            opened = self._comment_dialog is not None
+        else:
+            taxon = plan.taxa.get(action.taxon_id) or StudyTaxon(
+                action.taxon_id, action.taxon_name
+            )
+            self._plan_prefill = (
+                "identify",
+                (taxon, evaluation.body, evaluation.disagreement),
+            )
+            self._open_add_id()
+            opened = self._add_id_dialog is not None
+        self._plan_prefill = None
+        self._plan_dialog_observation = observation.obs_id if opened else None
+
+    def _plan_submitted_action(self, observation_id: int, action) -> int | None:
+        """The local action already carrying this plan row, if any.
+
+        Covers rows submitted in an earlier session whose journal entry is
+        still unresolved, so a restart can't offer the same post twice. An
+        action that ended without posting, belongs to another account, or
+        posts something else doesn't count.
+        """
+        submitted = self._plan_submitted.get(observation_id)
+        if self._action_manager is None:
+            return submitted
+        login = self._plan_login().casefold()
+        unresolved: int | None = None
+        for row in self._action_manager.actions_for_observation(observation_id):
+            journaled = present_identify_action(row)
+            usable = (
+                journaled.account_login.strip().casefold() == login
+                and journaled.state not in _PLAN_RELEASED_STATES
+            )
+            if journaled.local_action_id == submitted:
+                if usable:
+                    return submitted
+                submitted = None
+            elif (
+                usable
+                and unresolved is None
+                and journaled.state in _REVIEWED_BLOCKING_STATES
+                and self._journal_action_is_plan_row(journaled, action)
+            ):
+                unresolved = journaled.local_action_id
+        return submitted if submitted is not None else unresolved
+
+    @staticmethod
+    def _journal_action_is_plan_row(
+        journaled: IdentifyActionPresentation, action: PlannedAction
+    ) -> bool:
+        """True when a journal row posts what this plan row would post."""
+        if action.action == ACTION_COMMENT:
+            # The posted body may add @mentions, or edits, around the text.
+            return journaled.action_type == "comment" and normalize_name(
+                action.comment
+            ) in normalize_name(journaled.payload_body)
+        return (
+            journaled.action_type == "identification"
+            and journaled.taxon_id == action.taxon_id
+        )
+
+    def _plan_row_unfinished(self, observation: StudyObservation) -> bool:
+        """True when a plan row still has something to post here.
+
+        Such rows are shown even when the observation is already reviewed:
+        iNaturalist marks it reviewed when you add an ID, which is exactly
+        where follow-up comments are planned.
+        """
+        if self._action_plan is None:
+            return False
+        action = self._action_plan.action_for(observation.obs_id)
+        return (
+            action is not None
+            and self._plan_evaluation(observation, action).ready
+            and self._plan_submitted_action(observation.obs_id, action) is None
+        )
+
+    def _current_plan_details_arrived(self) -> None:
+        """Re-judge the current plan row, and open it if P was waiting."""
+        self._update_plan_banner()
+        if self._plan_open_after_refresh == self._current_observation().obs_id:
+            self._plan_open_after_refresh = None
+            self._apply_planned_action()
+
+    def _reconcile_plan_submission(self, action: object) -> None:
+        """Follow a plan row's journal action once it changes state."""
+        if self._action_plan is None or not isinstance(action, dict):
+            return
+        observation_id = _coerce_int(action.get("observation_id"))
+        state = str(action.get("state") or "")
+        if (
+            observation_id is not None
+            and self._plan_submitted.get(observation_id)
+            == _coerce_int(action.get("local_action_id"))
+            and state in _PLAN_RELEASED_STATES
+        ):
+            del self._plan_submitted[observation_id]
+            if state == "tracking_cancelled":
+                # It may have reached iNaturalist, so the details held can't
+                # show whether the row is still needed. Read them again.
+                self._detail_loaded_at.pop(observation_id, None)
+                if (
+                    self._session.items
+                    and self._current_observation().obs_id == observation_id
+                ):
+                    self._start_detail_request(
+                        [observation_id],
+                        explicit=False,
+                        operation="Load action plan details",
+                    )
+        self._update_plan_banner()
+
+    def _record_plan_submission(self, observation_id: int, action_id: int) -> bool:
+        """Remember a journaled plan row; return whether it came from the plan."""
+        if (
+            self._action_plan is None
+            or self._plan_dialog_observation != observation_id
+        ):
+            return False
+        self._plan_dialog_observation = None
+        self._plan_submitted[observation_id] = action_id
+        self._update_plan_banner()
+        return True
+
     def _open_add_id(self) -> None:
         if self._closed or self._action_manager is None or not self._session.items:
             return
@@ -3774,6 +4213,13 @@ class IdentifyWindow(QMainWindow):
 
             dialog.finished.connect(restore_codex_dialog)
         dialog.show()
+        prefill, self._plan_prefill = self._plan_prefill, None
+        if prefill is not None and prefill[0] == "identify":
+            planned_taxon, planned_body, planned_disagreement = prefill[1]
+            dialog.apply_planned_identification(
+                planned_taxon, planned_body, planned_disagreement
+            )
+            return
         draft = self._add_id_draft
         if (
             draft is not None
@@ -3796,6 +4242,7 @@ class IdentifyWindow(QMainWindow):
     def _add_id_dialog_destroyed(self, dialog: IdentifyAddIDDialog) -> None:
         if self._add_id_dialog is dialog:
             self._add_id_dialog = None
+            self._plan_dialog_observation = None
             if not self._closed:
                 self._refresh_action_entry_availability()
 
@@ -3829,6 +4276,7 @@ class IdentifyWindow(QMainWindow):
         """Advance only after durable enqueue, then authorize this exact row."""
         if self._closed or self._action_manager is None:
             return
+        self._record_plan_submission(int(observation_id), int(action_id))
         # Reflect the suggested taxon in the header immediately, before any
         # advance.  It is keyed by observation ID, so it stays correct whether
         # or not Add ID advances to the next observation.
@@ -3912,18 +4360,33 @@ class IdentifyWindow(QMainWindow):
         self._comment_dialog = dialog
         self._refresh_action_entry_availability()
         dialog.show()
+        prefill, self._plan_prefill = self._plan_prefill, None
+        if prefill is not None and prefill[0] == "comment":
+            dialog.apply_planned_comment(prefill[1][0])
 
     def _comment_dialog_destroyed(self, dialog: IdentifyCommentDialog) -> None:
         if self._comment_dialog is dialog:
             self._comment_dialog = None
+            self._plan_dialog_observation = None
             if not self._closed:
                 self._refresh_action_entry_availability()
 
     def _comment_journaled(self, action_id: int, observation_id: int) -> None:
-        """Authorize only the exact inserted row; Comment never navigates."""
-        del observation_id
+        """Authorize only the exact inserted row.
+
+        A plain comment never navigates; a comment posted from an action-plan
+        row advances like Add ID does, so a plan can be worked through in order.
+        """
         if self._closed or self._action_manager is None:
             return
+        from_plan = self._record_plan_submission(int(observation_id), int(action_id))
+        if (
+            from_plan
+            and self._settings.identify_advance_after_identification
+            and self._session.items
+            and self._current_observation().obs_id == int(observation_id)
+        ):
+            self.move_observation(1)
         if self._action_manager.request_dispatch(int(action_id)):
             self.statusBar().showMessage(
                 f"Comment saved locally as action #{int(action_id)}; authorized for submission.",

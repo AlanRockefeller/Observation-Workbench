@@ -30,7 +30,10 @@ from observation_workbench.ui.clipboard_shortcuts import (
     handle_super_clipboard_shortcut,
 )
 from observation_workbench.services.local_taxonomy import LocalTaxonomy
-from observation_workbench.ui.taxon_autocomplete import TaxonAutocompleteField
+from observation_workbench.ui.taxon_autocomplete import (
+    TaxonAutocompleteField,
+    TaxonAutocompleteItem,
+)
 
 log = logging.getLogger(__name__)
 
@@ -212,6 +215,31 @@ class IdentifyAddIDDialog(QDialog):
             return False
         if not self._body_edit.toPlainText().strip():
             self._body_edit.setPlainText(str(comment or "").strip())
+        self._taxon_field.focus_editor()
+        return True
+
+    def apply_planned_identification(
+        self, taxon: StudyTaxon, body: str, disagreement: bool
+    ) -> bool:
+        """Pre-fill a reviewed action-plan row; the user still presses Submit."""
+        if self._closed or self._busy or taxon.taxon_id <= 0:
+            return False
+        self._taxon_field.select_known_taxon(
+            TaxonAutocompleteItem(
+                taxon_id=taxon.taxon_id,
+                scientific_name=taxon.name,
+                preferred_common_name=taxon.common_name,
+                rank=taxon.rank,
+            )
+        )
+        self._body_edit.setPlainText(str(body or ""))
+        self._disagree_check.setChecked(bool(disagreement))
+        self._set_status(
+            "Pre-filled from the action plan. Check the photos and the text, "
+            "then Submit (Enter) or Cancel.",
+            sticky=True,
+        )
+        # Focus stays on the taxon field, where Enter submits.
         self._taxon_field.focus_editor()
         return True
 

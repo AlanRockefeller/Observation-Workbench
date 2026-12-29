@@ -75,6 +75,11 @@ def identify_shortcut_sections() -> tuple[ShortcutSection, ...]:
                         "immediately. See the result when you come back."
                     ),
                 ),
+                (
+                    "P",
+                    "Action plan only: open Add ID or Comment pre-filled with the "
+                    "planned action. Nothing posts until you press Submit",
+                ),
             ),
         ),
         (
