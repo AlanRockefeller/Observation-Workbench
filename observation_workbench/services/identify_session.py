@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable, Iterable
+from typing import TYPE_CHECKING, Callable, Iterable
 
 from observation_workbench.api.client import INatClient
 from observation_workbench.api.parsers import parse_observation
 from observation_workbench.models import StudyObservation
+
+if TYPE_CHECKING:
+    from observation_workbench.services.action_plan import ActionPlan
 
 _USER_SPECIFIC_PARAM_KEYS = frozenset({"reviewed", "viewer_id"})
 _REVIEWED_PARAM_KEY = "reviewed"
@@ -175,6 +178,9 @@ class IdentifySession:
     plan: IdentifyQueryPlan
     items: list[IdentifySessionItem] = field(default_factory=list)
     total_results: int = 0
+    # Set when the queue was opened from an action-plan file: the Identify
+    # window then shows each observation's planned ID or comment.
+    action_plan: "ActionPlan | None" = None
 
     def replace(self, observation: StudyObservation) -> bool:
         """Replace an observation by stable API ID, never by a list position."""

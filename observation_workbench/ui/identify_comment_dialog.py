@@ -116,6 +116,17 @@ class IdentifyCommentDialog(IdentifyJournalDialog):
         super().showEvent(event)
         self._body_edit.setFocus()
 
+    def apply_planned_comment(self, body: str) -> bool:
+        """Pre-fill a reviewed action-plan comment; the user still submits it."""
+        if self._closed or self._busy or not str(body or "").strip():
+            return False
+        self._body_edit.setPlainText(str(body))
+        self._status.setText(
+            "Pre-filled from the action plan. Check it, then Submit "
+            "(Ctrl+Enter) or Cancel."
+        )
+        return True
+
     def _body_changed(self) -> None:
         if not self._busy:
             self._status.setText("")

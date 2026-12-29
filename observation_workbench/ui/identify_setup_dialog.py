@@ -7,12 +7,14 @@ import logging
 import re
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Qt, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QGridLayout,
@@ -40,6 +42,12 @@ from observation_workbench.api.observation_url import (
     ObservationURLParseError,
     ObservationURLQuery,
     parse_observations_url,
+)
+from observation_workbench.services.action_plan import (
+    ActionPlan,
+    ActionPlanError,
+    load_action_plan,
+    validate_plan_taxa,
 )
 from observation_workbench.services.identify_presets import (
     PresetCancelled,
@@ -217,6 +225,7 @@ class IdentifySetupDialog(QDialog):
         # table was edited before execution (history must replay what ran).
         self._parsed_params: tuple[tuple[str, str], ...] = ()
         self._quick_buttons: list[QPushButton] = []
+        self._plan_button: QPushButton | None = None
         # Friendly-name (taxon/place) resolution is read-only metadata that
         # shouldn't compete with the count preview / session build for the
         # shared client's 1 req/s budget; default to the same client so
@@ -351,6 +360,20 @@ class IdentifySetupDialog(QDialog):
         quick.addWidget(self._fungi_kingdom_button, 0, 1)
         quick.addWidget(self._maverick_button, 1, 0)
         quick.addWidget(self._dna_button, 1, 1)
+        if not self._append_to_queue:
+            self._plan_button = self._quick_button(
+                "Work through an action plan…",
+                "A CSV file of planned identifications and comments. Each one is "
+                "shown with its photos and posts only when you press Submit.",
+                body,
+            )
+            self._plan_button.clicked.connect(
+                lambda _checked=False: self.choose_action_plan()
+            )
+            quick.addWidget(self._plan_button, 2, 0, 1, 2)
+            if not self._preset_available(self._plan_button):
+                self._plan_button.setEnabled(False)
+                self._plan_button.setToolTip("Sign in from the main window first.")
         quick.setColumnStretch(0, 1)
         quick.setColumnStretch(1, 1)
         body_layout.addLayout(quick)
@@ -670,7 +693,132 @@ class IdentifySetupDialog(QDialog):
             return bool(self._login) and self._user_id > 0
         return True
 
+    def choose_action_plan(self) -> bool:
+        """Ask for a plan file and start loading it; False if nothing started."""
+        if not self._is_open() or self._execution_active:
+            return False
+        if not self._api_token:
+            QMessageBox.information(
+                self,
+                "Sign in first",
+                "Working through an action plan posts identifications, so sign in "
+                "from the main window first.",
+            )
+            return False
+        path, _filter = QFileDialog.getOpenFileName(
+            self,
+            "Open action plan",
+            self._settings.identify_last_action_plan_dir,
+            "Action plans (*.csv);;All files (*)",
+        )
+        if not path:
+            return False
+        self._settings.identify_last_action_plan_dir = str(Path(path).parent)
+        try:
+            plan = load_action_plan(path)
+        except (ValueError, OSError) as exc:
+            # ActionPlanError and UnicodeDecodeError are both ValueErrors.
+            QMessageBox.warning(self, "Action plan not loaded", str(exc))
+            return False
+        self._start_action_plan_session(plan)
+        return True
+
+    def _start_action_plan_session(self, plan: ActionPlan) -> None:
+        """Check the plan's taxa, then build a queue of its observations in order."""
+        if not self._is_open() or self._execution_active:
+            return
+        self._supersede_pending_preset()
+        parse_generation = self._parse_generation
+        self._execution_generation += 1
+        execution_generation = self._execution_generation
+        self._execution_active = True
+        self._set_query_controls_enabled(False)
+        self._count_label.setText(
+            f"Checking the plan's taxa and loading {len(plan.actions):,} observations…"
+        )
+        self._update_execute_enabled()
+        query_plan = IdentifyQueryPlan(
+            params=(("id", ",".join(str(i) for i in plan.observation_ids)),),
+            sources=(f"Action plan {plan.name}",),
+            session_limit=len(plan.actions),
+            prefetch_radius=self._radius_spin.value(),
+            source_kind="action_plan",
+            display_url=id_list_url(plan.observation_ids),
+        )
+
+        def is_current() -> bool:
+            return (
+                self._is_callback_current(parse_generation)
+                and execution_generation == self._execution_generation
+            )
+
+        def read() -> IdentifySession:
+            checked = validate_plan_taxa(
+                plan,
+                lambda ids: self._client.get_taxa_by_ids(ids).get("results") or [],
+            )
+            session = load_identify_session(
+                self._client,
+                query_plan,
+                self._api_token,
+                is_cancelled=lambda: not is_current(),
+            )
+            session.action_plan = checked
+            return session
+
+        def finish() -> None:
+            self._execution_active = False
+            self._set_query_controls_enabled(True)
+            self._update_execute_enabled()
+
+        def success(session: object) -> None:
+            if not is_current() or not isinstance(session, IdentifySession):
+                return
+            finish()
+            loaded = {item.observation_id for item in session.items}
+            missing = [i for i in plan.observation_ids if i not in loaded]
+            if not session.items:
+                self._count_label.setText("No plan observations could be loaded")
+                QMessageBox.information(
+                    self, "No observations", "None of the plan's observations loaded."
+                )
+                return
+            if missing:
+                QMessageBox.information(
+                    self,
+                    "Some observations did not load",
+                    f"{len(missing):,} of the plan's observations were not returned "
+                    "by iNaturalist (deleted, or hidden from you) and are left out: "
+                    + ", ".join(str(i) for i in missing[:20])
+                    + ("…" if len(missing) > 20 else ""),
+                )
+            self.session_ready.emit(session)
+            self.accept()
+
+        def failure(exc: Exception) -> None:
+            if not is_current():
+                return
+            finish()
+            if isinstance(exc, IdentifySessionCancelled):
+                self._count_label.setText("Action plan loading cancelled")
+                return
+            if isinstance(exc, ActionPlanError):
+                self._count_label.setText("Action plan not loaded")
+                QMessageBox.warning(self, "Action plan not loaded", str(exc))
+                return
+            self._count_label.setText("Action plan not loaded")
+            show_safe_read_failure(
+                self,
+                "Load action plan",
+                exc,
+                lambda: self._start_action_plan_session(plan),
+            )
+
+        self._start_read("Load action plan", read, success, failure)
+
     def _preset_available(self, button: QPushButton) -> bool:
+        if button is self._plan_button:
+            return bool(self._api_token)
         if button is self._maverick_button:
             return bool(self._login)
         if button is self._dna_button:

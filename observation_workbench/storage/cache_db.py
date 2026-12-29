@@ -1430,11 +1430,12 @@ class CacheDB:
     ) -> IdentifyConfirmationResult:
         """Confirm one row and atomically cancel its queued retry lineage.
 
-        A source action can become confirmed during a safe verification read
-        after the user has already created a linked duplicate-risk retry.  The
-        source transition and cancellation therefore share one write
-        transaction: no queued descendant can remain independently eligible
-        once the source is known to exist on iNaturalist.
+        An action can become confirmed during a safe verification read after
+        the user has already created a linked duplicate-risk retry.  The
+        transition and cancellation therefore share one write transaction: no
+        queued attempt at the same write can remain independently eligible once
+        one attempt is known to exist on iNaturalist.  That covers the whole
+        lineage, not only descendants: two retries of one source are siblings.
         """
         expected = tuple(expected_states)
         _validate_identify_states(expected)
@@ -1474,21 +1475,23 @@ class CacheDB:
             # UNION (rather than UNION ALL) also makes this defensive against
             # a malformed legacy lineage cycle.
             retry_rows = conn.execute(
-                """WITH RECURSIVE descendants(local_action_id) AS (
-                       SELECT local_action_id
-                       FROM identify_actions
-                       WHERE parent_action_id=?
+                """WITH RECURSIVE attempts(id) AS (
+                       SELECT ?
                        UNION
-                       SELECT child.local_action_id
-                       FROM identify_actions AS child
-                       JOIN descendants AS parent
-                         ON child.parent_action_id=parent.local_action_id
+                       SELECT CASE WHEN a.local_action_id=known.id
+                                   THEN a.parent_action_id
+                                   ELSE a.local_action_id END
+                       FROM identify_actions AS a
+                       JOIN attempts AS known
+                         ON a.parent_action_id=known.id
+                         OR (a.local_action_id=known.id
+                             AND a.parent_action_id IS NOT NULL)
                    )
                    SELECT local_action_id, account_login, observation_id,
                           local_action_id IN (SELECT action_id FROM vision_actions) AS vision
                    FROM identify_actions
                    WHERE state='queued'
-                     AND local_action_id IN (SELECT local_action_id FROM descendants)
+                     AND local_action_id IN (SELECT id FROM attempts)
                    ORDER BY created_at, local_action_id""",
                 (int(action_id),),
             ).fetchall()

@@ -239,6 +239,18 @@ class TaxonAutocompleteField(QWidget):
     def focus_editor(self) -> None:
         self.line_edit.setFocus()
 
+    def select_known_taxon(self, item: TaxonAutocompleteItem) -> None:
+        """Select a taxon already resolved by ID, without a name search.
+
+        For callers that hold a validated iNaturalist taxon (an action plan):
+        a name search could pick a homonym or wait on the network.
+        """
+        if self._closed or item.taxon_id <= 0:
+            return
+        self._generation += 1
+        self._items = ()
+        self._select_item(item)
+
     def search_exact_name(self, name: str) -> bool:
         """Populate the editor and immediately resolve an exact taxon name."""
         query = str(name or "").strip()

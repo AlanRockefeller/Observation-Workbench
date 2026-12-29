@@ -895,6 +895,15 @@ class AppSettings:
         self._s.setValue("identify/last_url", value.strip())
 
     @property
+    def identify_last_action_plan_dir(self) -> str:
+        """Folder the last action-plan CSV was opened from."""
+        return self._s.value("identify/last_action_plan_dir", "", type=str)
+
+    @identify_last_action_plan_dir.setter
+    def identify_last_action_plan_dir(self, value: str) -> None:
+        self._s.setValue("identify/last_action_plan_dir", str(value or "").strip())
+
+    @property
     def identify_session_limit(self) -> int:
         return max(1, int(self._s.value("identify/session_limit", 200)))
 

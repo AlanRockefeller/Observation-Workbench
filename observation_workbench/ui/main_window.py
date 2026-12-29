@@ -24,7 +24,7 @@ import logging
 import random
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, List, Optional
 
@@ -109,6 +109,10 @@ from observation_workbench.services.bulk_disagree import (
     post_bulk_disagreement,
     taxon_is_strict_ancestor,
 )
+from observation_workbench.services.identify_recovery_notice import (
+    build_recovery_notice,
+    rows_to_check,
+)
 from observation_workbench.services.identification_actions import (
     AgreeResult,
     agree_with_consensus,
@@ -156,6 +160,9 @@ from observation_workbench.ui.dna_vote_review import DNAVoteReviewController
 
 log = logging.getLogger(__name__)
 
+# Startup checks of unfinished Identify actions give up after this long, so
+# the notice always appears, offline included.
+_STARTUP_RECOVERY_CHECK_TIMEOUT_MS = 20_000
 FIRST_PAGE_SIZE = 30  # small first batch → results appear quickly
 SUBSEQUENT_PAGE_SIZE = 100  # larger for "load more" batches
 AUTO_LOAD_MARGIN = 15  # auto-fetch next page when within this many obs of the end
@@ -204,7 +211,9 @@ class _ConfirmedRefreshSignals(QObject):
     failed = Signal(object)
 
 
-@dataclass(frozen=True)
+# Compared by identity: two reads of one observation carry the same values, and a
+# late result must not pass for the read that replaced it.
+@dataclass(frozen=True, eq=False)
 class _ConfirmedRefreshRequest:
     observation_id: int
     observation_uuid: str
@@ -1828,6 +1837,15 @@ class MainWindow(QMainWindow):
         act_identify.setToolTip("Open a read-only local iNaturalist Identify session")
         act_identify.triggered.connect(self._open_identify_setup)
         action_menu.addAction(act_identify)
+        act_action_plan = QAction("Work through an action plan…", self)
+        act_action_plan.setToolTip(
+            "Open a CSV of planned identifications and comments in the Identify "
+            "window; each one is shown with its photos and posts only on Submit"
+        )
+        act_action_plan.triggered.connect(
+            lambda _checked=False: self._open_identify_setup(action_plan=True)
+        )
+        action_menu.addAction(act_action_plan)
         act_bulk_provisional = QAction("Agree to DNA-backed IDs…", self)
         act_bulk_provisional.setToolTip(
             "Preview and supervise agreements with DNA-backed identifications "
@@ -1980,8 +1998,12 @@ class MainWindow(QMainWindow):
         act_open_logs.triggered.connect(self._open_log_folder)
         troubleshooting_menu.addAction(act_open_logs)
 
-    def _open_identify_setup(self) -> None:
-        """Open planning separately so this window remains the study browser."""
+    def _open_identify_setup(self, action_plan: bool = False) -> None:
+        """Open planning separately so this window remains the study browser.
+
+        With ``action_plan`` the file chooser opens straight away; cancelling
+        it closes the dialog again.
+        """
         from observation_workbench.ui.identify_setup_dialog import IdentifySetupDialog
 
         dialog = IdentifySetupDialog(
@@ -1994,6 +2016,10 @@ class MainWindow(QMainWindow):
             user_id=self._auth_state.user_id,
         )
         dialog.session_ready.connect(self._open_identify_window)
+        if action_plan:
+            QTimer.singleShot(
+                0, lambda: dialog.choose_action_plan() or dialog.reject()
+            )
         dialog.exec()
 
     def _open_identify_window(self, session) -> None:
@@ -2053,11 +2079,12 @@ class MainWindow(QMainWindow):
 
     def _run_startup_prompts(self) -> None:
         """Recovery comes first: unresolved Identify writes outrank orientation."""
-        self._show_startup_identify_recovery_prompt()
-        if self._closing:
-            return
-        if self._settings.show_welcome_at_startup:
-            self._show_welcome()
+
+        def welcome() -> None:
+            if not self._closing and self._settings.show_welcome_at_startup:
+                self._show_welcome()
+
+        self._start_startup_identify_recovery(welcome)
 
     def _welcome_features(self) -> list:
         from observation_workbench.ui.welcome_dialog import WelcomeFeature
@@ -2220,116 +2247,151 @@ class MainWindow(QMainWindow):
         self._settings.show_welcome_at_startup = dlg.show_at_startup
         self._settings.sync()
 
-    def _show_startup_identify_recovery_prompt(self) -> None:
-        """Offer recovery only after the visible MainWindow has entered its event loop."""
+    def _start_startup_identify_recovery(self, then: Callable[[], None]) -> None:
+        """Settle what a safe read can settle, then tell the user about the rest.
+
+        Uncertain rows (the app stopped mid-send, or the result was never
+        confirmed) are checked against iNaturalist first. A check is a read
+        only: it never sends anything and never authorizes the paused queue.
+        ``then`` runs once the notice (if any) has been dealt with.
+        """
+        if self._closing or self._startup_recovery_prompt_shown:
+            then()
+            return
+        state = self._auth_state
+        login = state.login if state.is_authenticated and not state.is_expired else ""
+        remaining = rows_to_check(self._identify_actions.list_actions(), login)
+        if not remaining:
+            self._show_startup_identify_recovery_prompt(())
+            then()
+            return
+        checked: list[int] = []
+        finished = False
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+
+        def finish() -> None:
+            nonlocal finished
+            if finished:
+                return
+            finished = True
+            timer.stop()
+            try:
+                self._identify_actions.verification_completed.disconnect(completed)
+            except (RuntimeError, TypeError):
+                pass
+            self.statusBar().clearMessage()
+            if not self._closing:
+                self._show_startup_identify_recovery_prompt(tuple(checked))
+            then()
+
+        def check_next() -> None:
+            while remaining and not self._closing:
+                action_id = remaining.pop(0)
+                if self._identify_actions.verify_again(action_id):
+                    checked.append(action_id)
+                    return
+            finish()
+
+        def completed(action_id: int, _result: object) -> None:
+            if not finished and checked and int(action_id) == checked[-1]:
+                check_next()
+
+        self._identify_actions.verification_completed.connect(completed)
+        timer.timeout.connect(finish)
+        timer.start(_STARTUP_RECOVERY_CHECK_TIMEOUT_MS)
+        count = len(remaining)
+        self.statusBar().showMessage(
+            f"Checking {count} unfinished Identify action"
+            f"{'' if count == 1 else 's'} on iNaturalist…"
+        )
+        check_next()
+
+    def _show_startup_identify_recovery_prompt(
+        self, checked_ids: tuple[int, ...] = ()
+    ) -> None:
+        """Say in plain words what didn't finish and what each button does."""
         if self._closing or self._startup_recovery_prompt_shown:
             return
         self._startup_recovery_prompt_shown = True
-        summary = self._identify_actions.action_summary()
-        queue = self._identify_actions.queue_summary()
+        state = self._auth_state
+        signed_in = state.is_authenticated and not state.is_expired
+        notice = build_recovery_notice(
+            self._identify_actions.list_actions(),
+            login=state.login,
+            signed_in=signed_in,
+            checked_ids=checked_ids,
+        )
+        if notice is None:
+            return
+        text = notice.text
         auth_failure_count = (
             self._identify_actions.retryable_authentication_failure_count()
         )
-        migrated = self._identify_actions.migrated_manual_retry_count
-        relevant = {
-            "submitted_unverified": summary.submitted_unverified,
-            "ambiguous": summary.ambiguous,
-            "failed_retryable": summary.failed_retryable,
-            "failed_terminal": summary.failed_terminal,
-        }
-        if (
-            not queue.eligible_for_current_account
-            and not queue.queued_for_other_accounts
-            and not any(relevant.values())
-            and not migrated
-        ):
-            return
-        lines = [
-            "Pending or attention-required local Identify actions were found. They are paused.",
-            "",
-        ]
-        if queue.eligible_for_current_account:
-            lines.append(
-                f"Queued for the current account ({queue.current_login}): "
-                f"{queue.eligible_for_current_account}"
-            )
-        if queue.queued_for_other_accounts:
-            owners = ", ".join(queue.other_account_logins)
-            suffix = f" ({owners})" if owners else ""
-            lines.append(
-                f"Queued for other account(s){suffix}: {queue.queued_for_other_accounts}"
-            )
-        labels = {
-            "submitted_unverified": "Submitted; awaiting verification",
-            "ambiguous": "Ambiguous",
-            "failed_retryable": "Retryable failures",
-            "failed_terminal": "Terminal failures — correction required",
-        }
-        lines.extend(
-            f"{labels[key]}: {value}" for key, value in relevant.items() if value
-        )
         if auth_failure_count:
-            noun = "action" if auth_failure_count == 1 else "actions"
-            lines.extend(
-                (
-                    "",
-                    (
-                        f"{auth_failure_count} {noun} previously failed because "
-                        "iNaturalist rejected the authentication in use at that time."
-                    ),
-                    (
-                        "This is the recorded cause of those failures, not a check of "
-                        "your current token. If you authenticated since then, review and "
-                        "re-queue them; otherwise authenticate again first."
-                    ),
-                )
+            text += (
+                "\n\nSome of these failed because iNaturalist didn't accept the "
+                "sign-in in use then. If you've signed in since, they can be sent; "
+                "otherwise sign in first."
             )
-        if migrated:
-            lines.append(
-                f"Legacy manual retries migrated to linked queued actions: {migrated}"
+        box = QMessageBox(QMessageBox.Icon.Information, notice.title, text, parent=self)
+        send = None
+        if notice.send_count and signed_in:
+            send = box.addButton(
+                f"Send {notice.send_count} now", QMessageBox.ButtonRole.AcceptRole
             )
-        box = QMessageBox(
-            QMessageBox.Icon.Warning,
-            "Recover pending Identify actions",
-            "\n".join(lines),
-            parent=self,
-        )
-        review = box.addButton(
-            "Review pending actions", QMessageBox.ButtonRole.ActionRole
-        )
+        details = box.addButton("Show details…", QMessageBox.ButtonRole.ActionRole)
         authenticate = None
-        if auth_failure_count:
+        if notice.needs_sign_in or auth_failure_count or not signed_in:
             authenticate = box.addButton(
                 "Sign in to iNaturalist…", QMessageBox.ButtonRole.ActionRole
             )
-        resume = box.addButton(
-            "Resume queued actions", QMessageBox.ButtonRole.AcceptRole
-        )
-        leave = box.addButton("Leave paused", QMessageBox.ButtonRole.RejectRole)
-        resume.setEnabled(bool(queue.eligible_for_current_account))
-        box.setDefaultButton(leave)
+        later = box.addButton("Not now", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(later)
         box.exec()
         clicked = box.clickedButton()
-        if clicked is review:
+        if clicked is details:
             self._open_pending_identify_actions()
         elif authenticate is not None and clicked is authenticate:
             self._authenticate_to_inaturalist()
-        elif clicked is resume:
-            allowed, required = self._identify_actions.can_resume_queued_actions()
-            if allowed:
-                # The manager authorizes only the visible current-account
-                # snapshot; other-account rows and later enqueues stay paused.
-                self._identify_actions.resume_queued_actions()
-            else:
-                QMessageBox.information(
-                    self,
-                    "Identify actions remain paused",
-                    (
-                        f"Authenticate as {required} before resuming. No actions were sent."
-                        if required
-                        else "No queued actions belong to the current authenticated account."
-                    ),
-                )
+        elif send is not None and clicked is send:
+            self._send_recovery_notice_actions(notice.send_ids)
+
+    def _send_recovery_notice_actions(self, send_ids: tuple[int, ...]) -> None:
+        """Send the rows the startup notice counted, if they still need it.
+
+        Other-account rows, further retries and later enqueues stay paused. A
+        check that finished while the notice was open may have confirmed
+        another attempt at the same write, so the journal is read again first.
+        """
+        state = self._auth_state
+        current = build_recovery_notice(
+            self._identify_actions.list_actions(),
+            login=state.login,
+            signed_in=state.is_authenticated and not state.is_expired,
+        )
+        still_needed = set(current.send_ids) if current is not None else set()
+        wanted = tuple(i for i in send_ids if i in still_needed)
+        reasons: list[str] = []
+        rejected_count = len(send_ids) - len(wanted)
+        if rejected_count:
+            reasons.append(
+                "The queue changed while the message was open. Check Pending "
+                "Identify actions."
+            )
+        if wanted:
+            _sent, rejected = (
+                self._identify_actions.request_dispatch_actions_with_results(wanted)
+            )
+            rejected_count += len(rejected)
+            reasons.extend(r.reason for r in rejected)
+        if rejected_count:
+            QMessageBox.information(
+                self,
+                "Some actions were not sent",
+                f"{rejected_count} of {len(send_ids)} were not sent:\n"
+                + "\n".join(dict.fromkeys(reasons)),
+            )
 
     def _identify_actions_summary_changed(self, _summary: object) -> None:
         self._update_identify_actions_ui()
@@ -2340,7 +2402,11 @@ class MainWindow(QMainWindow):
     def _identify_actions_paused(self, _reason: str) -> None:
         self._update_identify_actions_ui()
 
-    def _identify_actions_changed(self, _action: object) -> None:
+    def _identify_actions_changed(self, action: object) -> None:
+        if isinstance(action, dict) and action.get("state") == "tracking_cancelled":
+            self._restart_confirmed_observation_refresh(
+                int(action.get("observation_id") or 0)
+            )
         self._update_identify_actions_ui()
 
     def _identify_actions_authentication_changed(self) -> None:
@@ -2467,6 +2533,19 @@ class MainWindow(QMainWindow):
         signals.failed.connect(failed)
         self._pool.start(worker)
 
+    def _restart_confirmed_observation_refresh(self, observation_id: int) -> None:
+        """Replace a read in flight with one that starts now.
+
+        A write whose tracking just stopped may have reached iNaturalist after
+        that read began. Identify windows would take its result as current and
+        could offer the same write again.
+        """
+        started = self._identify_refresh_in_flight.pop(observation_id, None)
+        if started is None:
+            return
+        latest = self._identify_refresh_pending.pop(observation_id, started)
+        self._start_confirmed_observation_refresh(replace(latest))
+
     def _confirmed_observation_refresh_loaded(
         self,
         signals: _ConfirmedRefreshSignals,
@@ -2539,7 +2618,7 @@ class MainWindow(QMainWindow):
     ) -> tuple[bool, _ConfirmedRefreshRequest | None]:
         """Retire exactly this in-flight read and obtain one coalesced rerun."""
         self._identify_refresh_live_signals.discard(signals)
-        if self._identify_refresh_in_flight.get(request.observation_id) != request:
+        if self._identify_refresh_in_flight.get(request.observation_id) is not request:
             return False, None
         self._identify_refresh_in_flight.pop(request.observation_id, None)
         if (
