@@ -483,8 +483,8 @@ def contains_planned_comment(body: str, comment: str) -> bool:
     text = _fold_quotes(body)
     pattern = r"\s+".join(re.escape(word) for word in wanted)
     for match in re.finditer(pattern, text):
-        before = text[: match.start()].rstrip(" \t")
-        after = text[match.end() :].lstrip(" \t")
+        before = _trim_spaces(text[: match.start()])
+        after = _trim_spaces(text[match.end() :])
         starts = (
             not before
             or before[-1] in "\n.!?:;,…)-–—"
@@ -556,6 +556,11 @@ def _ancestry_ids(ancestry: str) -> set[int]:
 def normalize_name(text: str) -> str:
     """Case-, space- and quote-insensitive form for comparing names."""
     return " ".join(_fold_quotes(text).split())
+
+
+def _trim_spaces(text: str) -> str:
+    """Strip every kind of space (non-breaking too) but keep line breaks."""
+    return re.sub(r"^[^\S\n]+|[^\S\n]+\Z", "", text)
 
 
 def _fold_quotes(text: str) -> str:

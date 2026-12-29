@@ -24,7 +24,7 @@ import logging
 import random
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, List, Optional
 
@@ -216,6 +216,8 @@ class _ConfirmedRefreshRequest:
     observation_id: int
     observation_uuid: str
     auth_generation: int
+    # Raised when a read is started over, so the first one's result is ignored.
+    restarts: int = 0
 
 
 class _ConfirmedRefreshWorker(QRunnable):
@@ -2353,20 +2355,43 @@ class MainWindow(QMainWindow):
         elif authenticate is not None and clicked is authenticate:
             self._authenticate_to_inaturalist()
         elif send is not None and clicked is send:
-            # Authorize only the rows this message counted; other-account rows,
-            # further retries and later enqueues stay paused.
-            _sent, rejected = (
-                self._identify_actions.request_dispatch_actions_with_results(
-                    notice.send_ids
-                )
+            self._send_recovery_notice_actions(notice.send_ids)
+
+    def _send_recovery_notice_actions(self, send_ids: tuple[int, ...]) -> None:
+        """Send the rows the startup notice counted, if they still need it.
+
+        Other-account rows, further retries and later enqueues stay paused. A
+        check that finished while the notice was open may have confirmed
+        another attempt at the same write, so the journal is read again first.
+        """
+        state = self._auth_state
+        current = build_recovery_notice(
+            self._identify_actions.list_actions(),
+            login=state.login,
+            signed_in=state.is_authenticated and not state.is_expired,
+        )
+        still_needed = set(current.send_ids) if current is not None else set()
+        wanted = tuple(i for i in send_ids if i in still_needed)
+        reasons: list[str] = []
+        rejected_count = len(send_ids) - len(wanted)
+        if rejected_count:
+            reasons.append(
+                "The queue changed while the message was open. Check Pending "
+                "Identify actions."
             )
-            if rejected:
-                reasons = "\n".join(dict.fromkeys(r.reason for r in rejected))
-                QMessageBox.information(
-                    self,
-                    "Some actions were not sent",
-                    f"{len(rejected)} of {notice.send_count} stayed paused:\n{reasons}",
-                )
+        if wanted:
+            _sent, rejected = (
+                self._identify_actions.request_dispatch_actions_with_results(wanted)
+            )
+            rejected_count += len(rejected)
+            reasons.extend(r.reason for r in rejected)
+        if rejected_count:
+            QMessageBox.information(
+                self,
+                "Some actions were not sent",
+                f"{rejected_count} of {len(send_ids)} were not sent:\n"
+                + "\n".join(dict.fromkeys(reasons)),
+            )
 
     def _identify_actions_summary_changed(self, _summary: object) -> None:
         self._update_identify_actions_ui()
@@ -2377,7 +2402,11 @@ class MainWindow(QMainWindow):
     def _identify_actions_paused(self, _reason: str) -> None:
         self._update_identify_actions_ui()
 
-    def _identify_actions_changed(self, _action: object) -> None:
+    def _identify_actions_changed(self, action: object) -> None:
+        if isinstance(action, dict) and action.get("state") == "tracking_cancelled":
+            self._restart_confirmed_observation_refresh(
+                int(action.get("observation_id") or 0)
+            )
         self._update_identify_actions_ui()
 
     def _identify_actions_authentication_changed(self) -> None:
@@ -2503,6 +2532,21 @@ class MainWindow(QMainWindow):
         signals.loaded.connect(loaded)
         signals.failed.connect(failed)
         self._pool.start(worker)
+
+    def _restart_confirmed_observation_refresh(self, observation_id: int) -> None:
+        """Replace a read in flight with one that starts now.
+
+        A write whose tracking just stopped may have reached iNaturalist after
+        that read began. Identify windows would take its result as current and
+        could offer the same write again.
+        """
+        started = self._identify_refresh_in_flight.pop(observation_id, None)
+        if started is None:
+            return
+        latest = self._identify_refresh_pending.pop(observation_id, started)
+        self._start_confirmed_observation_refresh(
+            replace(latest, restarts=started.restarts + 1)
+        )
 
     def _confirmed_observation_refresh_loaded(
         self,

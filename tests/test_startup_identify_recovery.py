@@ -34,6 +34,8 @@ class FakeManager(QObject):
 
 
 class FakeWindow(QMainWindow):
+    _send_recovery_notice_actions = MainWindow._send_recovery_notice_actions
+
     def __init__(self, rows, signed_in=True):
         super().__init__()
         self._closing = False
@@ -96,6 +98,19 @@ class StartupRecoveryTests(unittest.TestCase):
         window._show_startup_identify_recovery_prompt.assert_called_once_with((1,))
         then.assert_called_once()
 
+    def click_send(self, window, label, while_open=lambda: None):
+        """Show the notice, let ``while_open`` happen, then press ``label``."""
+        with patch.object(main_window, "QMessageBox") as box_class:
+            box = box_class.return_value
+            buttons = {}
+            box.addButton.side_effect = lambda text, _role: buttons.setdefault(
+                text, object()
+            )
+            box.exec.side_effect = while_open
+            box.clickedButton.side_effect = lambda: buttons[label]
+            MainWindow._show_startup_identify_recovery_prompt(window)
+        return box_class
+
     def test_send_now_authorizes_only_the_rows_the_message_counted(self):
         window = FakeWindow(
             [
@@ -105,18 +120,29 @@ class StartupRecoveryTests(unittest.TestCase):
                 row(4, "queued"),
             ]
         )
-        with patch.object(main_window, "QMessageBox") as box_class:
-            box = box_class.return_value
-            buttons = {}
-            box.addButton.side_effect = lambda text, _role: buttons.setdefault(
-                text, object()
-            )
-            box.clickedButton.side_effect = lambda: buttons["Send 2 now"]
-            MainWindow._show_startup_identify_recovery_prompt(window)
-            box_class.information.assert_not_called()
+        box_class = self.click_send(window, "Send 2 now")
+        box_class.information.assert_not_called()
         manager = window._identify_actions
         manager.request_dispatch_actions_with_results.assert_called_once_with((2, 4))
         manager.resume_queued_actions.assert_not_called()
+
+    def test_send_now_skips_a_write_confirmed_while_the_notice_was_open(self):
+        window = FakeWindow(
+            [
+                row(1, "ambiguous"),
+                row(2, "ambiguous", parent=1),
+                row(3, "queued", parent=1),
+                row(4, "queued"),
+            ]
+        )
+        manager = window._identify_actions
+
+        def confirm_sibling():
+            manager.rows[1] = row(2, "confirmed", parent=1)
+
+        box_class = self.click_send(window, "Send 2 now", confirm_sibling)
+        manager.request_dispatch_actions_with_results.assert_called_once_with((4,))
+        self.assertIn("1 of 2", box_class.information.call_args.args[2])
 
     def test_signed_out_or_nothing_uncertain_prompts_straight_away(self):
         window = FakeWindow([row(1, "ambiguous")], signed_in=False)
@@ -125,6 +151,50 @@ class StartupRecoveryTests(unittest.TestCase):
         self.assertEqual(window._identify_actions.verified, [])
         window._show_startup_identify_recovery_prompt.assert_called_once_with(())
         then.assert_called_once()
+
+
+class ConfirmedRefreshRestartTests(unittest.TestCase):
+    def test_read_that_began_before_tracking_stopped_is_ignored(self):
+        started = []
+        window = SimpleNamespace(
+            _closing=False,
+            _identify_refresh_auth_generation=0,
+            _identify_refresh_in_flight={},
+            _identify_refresh_pending={},
+            _identify_refresh_live_signals=set(),
+            _identify_refresh_warnings={},
+            _identify_windows={Mock()},
+            _client=Mock(),
+            _auth_state=SimpleNamespace(api_token="token"),
+            _pool=SimpleNamespace(start=started.append),
+            _replace_observation=Mock(),
+            _update_identify_actions_ui=Mock(),
+        )
+        for name in (
+            "_request_confirmed_observation_refresh",
+            "_start_confirmed_observation_refresh",
+            "_restart_confirmed_observation_refresh",
+            "_confirmed_observation_refresh_loaded",
+            "_complete_confirmed_observation_refresh",
+            "_record_confirmed_refresh_warning",
+            "_identify_actions_changed",
+        ):
+            setattr(window, name, getattr(MainWindow, name).__get__(window))
+        (identify,) = window._identify_windows
+        window._request_confirmed_observation_refresh(1, "")
+        window._identify_actions_changed(row(9, "confirmed"))
+        self.assertEqual(len(started), 1)
+        window._identify_actions_changed(row(9, "tracking_cancelled"))
+        self.assertEqual(len(started), 2)
+        record = {"results": [{"id": 1, "user": {"login": "x"}}]}
+        started[0].signals.loaded.emit(record)
+        identify.apply_confirmed_observation_refresh.assert_not_called()
+        started[1].signals.loaded.emit(record)
+        identify.apply_confirmed_observation_refresh.assert_called_once()
+        self.assertEqual(window._identify_refresh_in_flight, {})
+        # Nothing in flight: stopping tracking starts no read of its own.
+        window._identify_actions_changed(row(9, "tracking_cancelled"))
+        self.assertEqual(len(started), 2)
 
 
 if __name__ == "__main__":

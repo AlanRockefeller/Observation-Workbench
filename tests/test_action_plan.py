@@ -337,6 +337,8 @@ class EvaluatePlannedActionTests(unittest.TestCase):
             ("Hi Bob, please update. Thanks!", "Please update.", True),
             ("Please update\n\n@fan", "Please update", True),
             ("@fan Please update @other", "Please update", True),
+            ("\u00a0Please update.\u00a0", "Please update.", True),
+            ("Do not\u00a0please update. again", "Please update.", False),
             ("First line.\r\nSecond line.", "First line.\nSecond line.", True),
             ("Do not send Please update. again.", "Please update.", False),
             ("I disagree with the genus.", "agree", False),
