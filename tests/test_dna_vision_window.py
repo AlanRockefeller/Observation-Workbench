@@ -521,6 +521,23 @@ class MOWindowTests(WindowCase):
         self.assertEqual((self.names(), row.status), ([], status.NEEDS_REVIEW))
         self.assertEqual((row.write_ref, row.posted_at), ({}, None))
 
+    def test_reopening_during_a_removal_shows_it(self):
+        window, gate = self.held_removal()
+        window.close()
+        again = self.start()
+        self.assertIn("wasn’t confirmed", again.entries[1].note)
+        gate.set()
+        window.writes.waitForDone(5000)
+
+    def test_a_refused_removal_leaves_the_record_as_it_was(self):
+        window = self.start()
+        self.until(lambda: self.settled(window))
+        ref = self.store.get("mo", LOGIN, 1).write_ref
+        with mock.patch.object(self.mo, "delete_naming", side_effect=MOAPIError("namings", 401, "bad key")):
+            window._replace(window.entries[1], None)
+            self.until(lambda: window.problems)
+        self.assertEqual(self.store.get("mo", LOGIN, 1).write_ref, ref)
+
     def test_an_unconfirmed_removal_is_remembered(self):
         window = self.start()
         self.until(lambda: self.settled(window))

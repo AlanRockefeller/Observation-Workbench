@@ -1498,6 +1498,11 @@ class DNAVisionWindow(QMainWindow):
             self._tell("This ID was never confirmed. Open the observation to check it there first.")
             return
         recent = time.time() - float(entry.posted_at or 0) < DELETE_WITHIN_SECONDS
+        # Marked before anything is sent, so that a session that starts meanwhile, or
+        # after a crash, doesn't take the old name for granted.
+        ref.pop("removing", None)
+        entry.write_ref = {**ref, "removing": True}
+        self._save(entry, write_ref=entry.write_ref)
         # The user can change their mind until the old name is gone.
         entry.busy, entry.then = "removing the old name…", (target,)
         self._place(entry)
@@ -1506,10 +1511,11 @@ class DNAVisionWindow(QMainWindow):
         def work() -> str:
             try:
                 left = self.namer.remove(entry.obs_id, ref, recent=recent, cancelled=self.cancelled.is_set)
-            except MOWriteUncertain:
-                # It can be taken back again, whether or not it is still there.
-                entry.write_ref = {**ref, "removing": True}
-                self._save(entry, write_ref=entry.write_ref)
+            except (MOWriteUncertain, ReconciliationCancelled):
+                raise  # still marked: it can be taken back again, there or not
+            except Exception:
+                entry.write_ref = ref
+                self._save(entry, write_ref=ref)
                 raise
             # Saved here so that closing the window can't leave the old name on record.
             replacing = bool(entry.then and entry.then[0] is not None)
