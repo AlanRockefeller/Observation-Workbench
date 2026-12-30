@@ -806,6 +806,41 @@ class LinkedWindowTests(WindowCase):
         self.until(lambda: self.settled(window))
         self.assertEqual(self.mo_names(), ["Amanita muscaria"])
 
+    def test_changing_your_mind_about_a_deletion_reaches_the_copy(self):
+        for source, removed_first in (("mo", False), ("mo", True), ("inat", False), ("inat", True)):
+            with self.subTest(source, removed_first=removed_first):
+                window = self.start(source)
+                self.until(lambda: self.settled(window))
+                entry = window.entries[500 if source == "inat" else 55]
+                removal, lookup = threading.Event(), threading.Event()
+                self.addCleanup(removal.set)
+                self.addCleanup(lookup.set)
+                load, remove = window.engine.other.load_linked, window.namer.remove
+                delete = self.inat.delete_identification_v2
+                window.engine.other.load_linked = lambda *a: lookup.wait(10) and load(*a)  # noqa: B023
+                window.namer.remove = lambda *a, **k: removal.wait(10) and remove(*a, **k)  # noqa: B023
+                self.inat.delete_identification_v2 = lambda *a: removal.wait(10) and delete(*a)  # noqa: B023
+                name = entry.prepared.target
+                window._replace(entry, None)
+                window._sync_linked(entry, "")
+                window._replace(entry, name)
+                window._sync_linked(entry, name.name)
+                if removed_first:
+                    removal.set()
+                    self.until(lambda: not entry.mirror.busy)
+                    lookup.set()
+                else:
+                    lookup.set()
+                    self.until(lambda: not entry.mirror.looking_up)
+                    removal.set()
+                self.until(lambda: self.settled(window))
+                self.assertEqual(self.mo_names(), ["Amanita muscaria"])
+                self.assertEqual(self.inat.mine(500), [("Amanita muscaria", True)])
+                window.close()
+                for table in ("reviewed_inat", "reviewed_mo"):
+                    self.store._conn.execute(f"DELETE FROM {table}")
+                self.store._conn.commit()
+
     def test_the_run_waits_for_the_correction_of_the_copy(self):
         self.correct_during_a_run(paused_by_user=False)
 

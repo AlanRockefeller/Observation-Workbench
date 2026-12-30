@@ -1415,7 +1415,8 @@ class DNAVisionWindow(QMainWindow):
             self._place(entry)
             self._redraw(entry)
             return
-        if target is not None and target.taxon_id == entry.taxon_id and not self._in_doubt(entry):
+        there = entry.is_posted and not self._in_doubt(entry)
+        if target is not None and target.taxon_id == entry.taxon_id and there:
             self.statusBar().showMessage(f"It is already identified as {entry.name}.", 8000)
             return
         if entry.on_inat:
@@ -1605,8 +1606,12 @@ class DNAVisionWindow(QMainWindow):
             if live:
                 self._replace(mirror, None)
             return
-        if live and same_name(mirror.goal or mirror.name, name) and not self._in_doubt(mirror):
-            return
+        if live and not self._in_doubt(mirror):
+            coming = mirror.goal or mirror.name
+            if mirror.busy and mirror.then is not None:  # on its way out, or changing
+                coming = mirror.then[0].name if mirror.then[0] else ""
+            if coming and same_name(coming, name):
+                return
         if mirror is None:
             holder = self.mirrors.get(entry.linked_id)
             if holder is not None:
