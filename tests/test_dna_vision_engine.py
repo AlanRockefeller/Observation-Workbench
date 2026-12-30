@@ -2,8 +2,10 @@
 
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from dna_vision_fakes import (
     LOGIN,
@@ -27,6 +29,7 @@ from dna_vision_fakes import (
 )
 
 from observation_workbench.api.mycomap_vision import MycomapVisionError
+from observation_workbench.models import StudyTaxon
 from observation_workbench.services import dna_vision_store as status
 from observation_workbench.services.dna_vision_engine import (
     DNAVisionEngine,
@@ -234,6 +237,34 @@ class MOEngineTests(EngineCase):
             self.assertEqual((prepared.linked.same, prepared.assessment.automatic(85)), (same, same))
             self.assertEqual(prepared.linked.target.taxon_id, MUSCARIA["id"])
 
+    def test_a_shared_linked_record_uses_vision_once(self):
+        engine = self.engine(INatSite(FakeINat(), LOGIN, lambda: "jwt"), FakeVision({55: GOOD}))
+        answer, both = engine.vision.identify, threading.Barrier(2)
+
+        def slowly(*args):
+            time.sleep(0.05)
+            return answer(*args)
+
+        engine.vision.identify = slowly
+
+        def ask():
+            both.wait()
+            engine.ask_vision(55, running, source="mo")
+
+        askers = [threading.Thread(target=ask) for _ in range(2)]
+        for asker in askers:
+            asker.start()
+        for asker in askers:
+            asker.join()
+        self.assertEqual(engine.vision.asked, [55])
+
+    def test_common_names_dont_hide_your_own_id(self):
+        named = {**MUSCARIA, "preferred_common_name": "Fly Agaric"}
+        obs = observation(1, its(1), identifications=[ident(LOGIN, named)])
+        with mock.patch.object(StudyTaxon, "show_common_names", True):
+            read = INatSite(FakeINat(obs), LOGIN, lambda: "jwt").load([1], running)[1]
+        self.assertEqual(read.my_identifications[0].name, "Amanita muscaria")
+
     def test_linked_records_are_read_together(self):
         ids = range(1, 11)
         mo = FakeMO(*(mo_observation(100 + i, []) for i in ids), names=self.NAMES)
@@ -319,6 +350,57 @@ class MONamerTests(unittest.TestCase):
         self.mo.drop_answer = True
         self.assertTrue(self.apply()["created"])
         self.assertEqual(len(self.mo.writes), 1)
+
+    def someone_elses_name(self, *votes):
+        obs = self.mo.observations_by_id[1]
+        obs["namings"] = [{"id": 5, "name": mo_name(20, "Amanita muscaria"), "owner": {"id": 99}, "confidence": 1}]
+        obs["votes"] = [{"naming_id": 5, "confidence": c, "owner": owner} for c, owner in votes]
+        return obs
+
+    def test_an_anonymous_vote_confirms_nothing(self):
+        self.someone_elses_name((3.0, None))
+        self.mo.lost = True
+        with self.assertRaises(MOWriteUncertain):
+            self.apply()
+
+    def test_an_anonymous_account_can_still_confirm_its_own_proposal(self):
+        self.mo.anonymous = self.mo.drop_answer = True
+        self.assertTrue(self.apply()["created"])
+
+    def test_a_vote_that_may_still_be_there_is_not_called_removed(self):
+        self.someone_elses_name()
+        self.mo.anonymous = True
+        ref = self.apply()
+        self.mo.lost = True
+        with self.assertRaises(MOWriteUncertain):
+            self.namer.remove(1, ref, recent=True, cancelled=running)
+
+    def unconfirmed(self):
+        """It goes through, but neither the answer nor the check arrives."""
+        snapshot = self.mo.observation(1, running)["results"][0]
+        self.mo.drop_answer = self.mo.down = True
+        with self.assertRaises(MOWriteUncertain) as caught:
+            self.apply(snapshot=snapshot)
+        self.mo.drop_answer = self.mo.down = False
+        return caught.exception.pending
+
+    def test_trying_again_remembers_the_vote_from_before(self):
+        self.someone_elses_name((1, {"id": 7}))
+        ref = self.apply(earlier=self.unconfirmed())
+        self.assertEqual((ref["created"], ref["previous_vote"]), (False, 1.0))
+        self.namer.remove(1, ref, recent=True, cancelled=running)
+        self.assertEqual(self.mo.writes, [("vote", 1, 5, 3.0), ("vote", 1, 5, 1.0)])
+
+    def test_trying_again_remembers_that_the_name_is_ours(self):
+        ref = self.apply(earlier=self.unconfirmed())
+        self.assertEqual(len(self.mo.writes), 1)
+        self.namer.remove(1, ref, recent=True, cancelled=running)
+        self.assertEqual(self.mo.observations_by_id[1]["namings"], [])
+
+    def test_another_name_replaces_an_unconfirmed_one(self):
+        self.mo.name_records.append(mo_name(21, "Amanita pantherina"))
+        self.namer.apply(1, 21, running, reason="DNA", earlier=self.unconfirmed())
+        self.assertEqual([n["name"]["id"] for n in self.mo.observations_by_id[1]["namings"]], [21])
 
     def test_an_unconfirmed_write_is_never_repeated(self):
         self.mo.create_naming = lambda *a, **k: {"results": []}

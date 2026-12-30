@@ -13,6 +13,7 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from dna_vision_fakes import (
+    AMANITA,
     LOGIN,
     MUSCARIA,
     PANTHERINA,
@@ -51,7 +52,6 @@ from observation_workbench.ui.dna_vision_dialogs import DNAVisionConfig
 
 GOOD = vision(("Amanita muscaria", 0.8), ("Amanita pantherina", 0.1))
 POOR = vision(("Russula emetica", 0.8))
-ORIGINAL_POST = FakeINat.create_identification_v2
 WRONG = Target(PANTHERINA["id"], PANTHERINA["name"])
 
 
@@ -212,6 +212,52 @@ class INatWindowTests(WindowCase):
         self.until(lambda: self.settled(window) and window.entries[1].status == status.CORRECTED)
         self.assertEqual(self.inat.mine(1), [("Amanita pantherina", True)])
 
+    def test_a_coarser_name_picked_by_hand_disagrees(self):
+        window = self.start({1: POOR}, observation(1, its(1), MUSCARIA))
+        self.until(lambda: self.settled(window))
+        window._apply(window.entries[1], Target(AMANITA["id"], AMANITA["name"]))
+        self.until(lambda: self.settled(window))
+        self.assertEqual(self.inat.writes, [("identify", 1, AMANITA["id"], True)])
+
+    def slow_lookup(self):
+        """A name lookup that waits for the event."""
+        window = self.start({1: POOR, 2: POOR}, *(observation(i, its(i)) for i in (1, 2)))
+        self.until(lambda: self.settled(window) and window.current)
+        gate, resolve = threading.Event(), window.engine.site.resolve
+        self.addCleanup(gate.set)
+        window.engine.site.resolve = lambda *a: gate.wait(10) and resolve(*a)
+        window._use_name(window.current, "Amanita pantherina")
+        return window, gate
+
+    def test_a_late_name_lookup_cannot_undo_a_skip(self):
+        window, gate = self.slow_lookup()
+        skipped = window.current
+        window._skip()
+        gate.set()
+        self.until(lambda: not window._jobs)
+        self.assertEqual((self.inat.writes, skipped.status), ([], status.SKIPPED))
+
+    def test_a_late_name_lookup_is_dropped_after_moving_on(self):
+        window, gate = self.slow_lookup()
+        window._show(next(e for e in window.entries.values() if e is not window.current))
+        self.assertIn("moved on", window.statusBar().currentMessage())
+        gate.set()
+        self.until(lambda: not window._jobs)
+        self.assertEqual(self.inat.writes, [])
+
+    def test_giving_up_on_an_unconfirmed_id_frees_the_run(self):
+        window = self.start({i: GOOD for i in (1, 2)}, *(observation(i, its(i)) for i in (1, 2)))
+        self.until(lambda: window.posting)
+        entry = window.posting
+        entry.busy, entry.posted_at = "checking…", None
+        window._id_changed(entry, {"state": "tracking_cancelled"})
+        self.assertEqual(entry.busy, "")
+        self.assertIn("never confirmed", entry.note)
+        entry.busy, entry.undo_id, entry.then = "checking…", 99, (None,)
+        window._undo_changed(entry, {"state": "tracking_cancelled"})
+        self.assertEqual((entry.busy, entry.undo_id), ("", 0))
+        self.assertIn("deletion was never confirmed", entry.note)
+
     def test_an_id_you_made_meanwhile_is_respected(self):
         window = self.start({1: GOOD}, observation(1, its(1)))
         get = self.inat.get_observation_by_id
@@ -317,6 +363,18 @@ class INatWindowTests(WindowCase):
         self.assertEqual(len(self.inat.writes), 1)
         self.assertEqual(failed.status, status.NEEDS_REVIEW)
 
+    def test_another_name_after_a_refusal_goes_on_with_the_run(self):
+        window = self.start({i: GOOD for i in (1, 2)}, *(observation(i, its(i)) for i in (1, 2)))
+        self.inat.refuse_posts = True
+        self.until(lambda: window.problems)
+        failed = window.current
+        self.inat.refuse_posts = False
+        window._apply(failed, WRONG)
+        self.assertIs(window.posting, failed)  # the next one waits for it
+        self.until(lambda: self.settled(window))
+        self.assertEqual(len(self.inat.writes), 2)
+        self.assertEqual(failed.status, status.APPROVED)
+
     def test_preparing_can_stop_while_posting_goes_on(self):
         spent = MycomapVisionError("Allowance used up", status_code=429, code="quota_exceeded")
         window = self.start({3: GOOD, 2: spent, 1: spent}, *(observation(i, its(i)) for i in (1, 2, 3)))
@@ -353,6 +411,94 @@ class MOWindowTests(WindowCase):
         )
         self.assertEqual(self.store.get("mo", LOGIN, 1).status, status.CORRECTED)
         self.assertEqual(self.store.counts("inat", LOGIN), {})
+
+
+    def start(self):
+        names = [mo_name(20, "Amanita muscaria"), mo_name(21, "Amanita pantherina"), mo_name(22, "Russula emetica")]
+        if not hasattr(self, "mo"):
+            self.mo = FakeMO(mo_observation(1, [{"id": 1, "bases": its(1)}]), names=names)
+        window = self.build("mo", MOSite(self.mo, LOGIN, 7, store=self.store, genbank=FakeGenBank()), FakeVision({1: GOOD}), login="")
+        window.namer = MONamer(self.mo, 7, "key")
+        return window
+
+    def settled(self, window):
+        done = not window.automatic or window.problems
+        return done and not window._jobs and not any(e.busy for e in window.entries.values())
+
+    def names(self):
+        return [n["name"]["name"] for n in self.mo.observations_by_id[1]["namings"]]
+
+    def held_removal(self):
+        window = self.start()
+        self.until(lambda: self.settled(window))
+        gate, remove = threading.Event(), window.namer.remove
+        self.addCleanup(gate.set)
+        window.namer.remove = lambda *a, **k: gate.wait(10) and remove(*a, **k)
+        window._apply(window.entries[1], Target(21, "Amanita pantherina"))
+        return window, gate
+
+    def test_the_last_choice_wins_while_the_old_name_is_removed(self):
+        window, gate = self.held_removal()
+        window._apply(window.entries[1], Target(22, "Russula emetica"))
+        gate.set()
+        self.until(lambda: self.settled(window))
+        self.assertEqual(self.names(), ["Russula emetica"])
+
+    def test_deleting_wins_too(self):
+        window, gate = self.held_removal()
+        window._replace(window.entries[1], None)
+        gate.set()
+        self.until(lambda: self.settled(window))
+        self.assertEqual((self.names(), window.entries[1].status), ([], status.REMOVED))
+
+    def test_closing_during_a_removal_keeps_the_record_right(self):
+        window, gate = self.held_removal()
+        window.closed = True  # as closeEvent does; the request is already on its way
+        gate.set()
+        window.writes.waitForDone(5000)
+        row = self.store.get("mo", LOGIN, 1)
+        self.assertEqual((self.names(), row.status), ([], status.NEEDS_REVIEW))
+        self.assertEqual((row.write_ref, row.posted_at), ({}, None))
+
+    def unconfirmed(self):
+        """The name goes through, but neither the answer nor the check arrives."""
+        window = self.start()
+        self.mo.drop_answer = True
+        create = self.mo.create_naming
+
+        def then_down(*args, **kwargs):
+            self.mo.down = True
+            return create(*args, **kwargs)
+
+        self.mo.create_naming = then_down
+        self.until(lambda: window.problems)
+        self.mo.down = self.mo.drop_answer = False
+        self.mo.create_naming = create
+        return window
+
+    def test_an_unconfirmed_name_goes_back_for_review(self):
+        window = self.unconfirmed()
+        window._leave()
+        entry = window.entries[1]
+        self.assertEqual(entry.status, status.NEEDS_REVIEW)
+        self.assertIn("not confirmed", entry.note)
+        window.close()
+        # Also in the next session, which can still settle it and then undo it.
+        again = self.start()
+        self.assertEqual(again.entries[1].status, status.NEEDS_REVIEW)
+        self.until(lambda: self.settled(again))
+        again._item_clicked(again.items[1])
+        self.until(lambda: again.current is again.entries[1])
+        again._approve()
+        self.until(lambda: self.settled(again))
+        self.assertEqual((len(self.mo.writes), again.entries[1].status), (1, status.APPROVED))
+        self.assertTrue(again.entries[1].write_ref["created"])
+
+    def test_another_name_settles_an_unconfirmed_one(self):
+        window = self.unconfirmed()
+        window._apply(window.entries[1], Target(21, "Amanita pantherina"))
+        self.until(lambda: self.settled(window))
+        self.assertEqual(self.names(), ["Amanita pantherina"])
 
 
 class LinkedWindowTests(WindowCase):
@@ -415,17 +561,46 @@ class LinkedWindowTests(WindowCase):
         self.assertEqual([w[0] for w in self.inat.writes], ["identify", "delete", "identify"])
 
     def test_both_sites_are_posted_to_at_the_same_time(self):
-        gate = threading.Event()
+        gate, started = threading.Event(), {"inat": threading.Event(), "mo": threading.Event()}
         self.addCleanup(gate.set)
-        with mock.patch.object(FakeINat, "create_identification_v2", autospec=True) as post:
-            post.side_effect = lambda *a, **k: gate.wait(10) and ORIGINAL_POST(*a, **k)
+
+        def held(site, post):
+            def wait(*args, **kwargs):
+                started[site].set()
+                gate.wait(10)
+                return post(*args, **kwargs)
+
+            return wait
+
+        with (
+            mock.patch.object(FakeINat, "create_identification_v2", held("inat", FakeINat.create_identification_v2)),
+            mock.patch.object(FakeMO, "create_naming", held("mo", FakeMO.create_naming)),
+        ):
             window = self.start("inat", wait=False)
-            self.until(lambda: self.mo.writes)  # while iNaturalist hasn't answered
-            self.assertEqual(self.inat.writes, [])
+            # Neither can finish before both have begun.
+            self.until(lambda: all(s.is_set() for s in started.values()))
+            self.assertEqual((self.inat.writes, self.mo.writes), ([], []))
             self.assertIsNotNone(window.posting)
             gate.set()
             self.until(lambda: self.settled(window))
         self.assertEqual(self.inat.mine(500), [("Amanita muscaria", True)])
+        self.assertEqual(self.mo_names(), ["Amanita muscaria"])
+
+    def test_deleting_during_a_linked_name_lookup_leaves_nothing_busy(self):
+        window = self.start("inat", vision(("Russula emetica", 0.9)))
+        window._approve()
+        self.until(lambda: self.settled(window))
+        entry, gate = window.entries[500], threading.Event()
+        self.addCleanup(gate.set)
+        load = window.engine.other.load_linked
+        window.engine.other.load_linked = lambda *a: gate.wait(10) and load(*a)
+        window._sync_linked(entry, "Amanita pantherina", asked=True)
+        self.assertTrue(entry.mirror.busy)
+        window._sync_linked(entry, "")
+        self.assertEqual(entry.mirror.busy, "")
+        gate.set()
+        self.until(lambda: self.settled(window))
+        self.assertEqual((entry.mirror.busy, self.mo.writes), ("", []))
 
     def test_a_refusal_there_is_an_alert_here(self):
         window = self.start("inat", refuse=MOAPIError("namings", 500, "Mushroom Observer is down"))

@@ -1,5 +1,6 @@
 """How DNA + Vision ID scores an observation."""
 
+import time
 import unittest
 
 from dna_vision_fakes import dna, vision
@@ -150,6 +151,20 @@ class LinkedTests(unittest.TestCase):
 
 
 class DiscussionTests(unittest.TestCase):
+    def test_a_warning_typed_by_the_validator_counts(self):
+        warned = score(subject(VALIDATED, Remark("stevilkinevil", "", "This sequence is contaminated")))
+        self.assertFalse(warned.automatic(CUTOFF))
+        self.assertTrue(score(subject(VALIDATED)).automatic(CUTOFF))
+
+    def test_a_run_of_apostrophes_is_read_quickly(self):
+        began = time.monotonic()
+        for mark in ("'", "’", "' ", "a'"):
+            self.assertFalse(mentions_sequence_trouble("sequence " + mark * 5000 + " thanks"))
+            self.assertFalse(mentions_sequence_trouble("wrong " + mark * 5000 + " thanks"))
+        self.assertLess(time.monotonic() - began, 1)
+        for text in ("The 'sequence' is wrong", "This 'ITS' looks 'wrong'", "wrong 'barcode' here"):
+            self.assertTrue(mentions_sequence_trouble(text), text)
+
     def test_sequence_trouble(self):
         for text in (
             "Could be a mismatched sequence",

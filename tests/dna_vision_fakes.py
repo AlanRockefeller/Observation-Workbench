@@ -255,6 +255,9 @@ class FakeMO:
         self.locked: set[int] = set()  # namings that MO won't delete
         self.drop_answer = False
         self.refuse: Exception | None = None
+        self.down = False  # reads fail
+        self.lost = False  # votes never arrive
+        self.anonymous = False  # this account hides its votes
         self.reads = 0
 
     def sequences_page(self, page, cancelled, *, observer=""):
@@ -266,6 +269,8 @@ class FakeMO:
         return {"number_of_pages": 2, "results": rows[:1] if page == 1 else rows[1:]}
 
     def observations(self, ids, cancelled):
+        if self.down:
+            raise MOAPIError("observations", 503, "down")
         self.reads += 1
         return {"results": [copy.deepcopy(self.observations_by_id[i]) for i in ids if i in self.observations_by_id]}
 
@@ -301,14 +306,19 @@ class FakeMO:
         self._set_vote(obs, self.next_id, vote)
         return self._answer(self.next_id)
 
-    @staticmethod
-    def _set_vote(obs, naming_id, vote):
-        votes = [v for v in obs.get("votes", []) if not (v["naming_id"] == naming_id and v["owner"]["id"] == 7)]
+    def _set_vote(self, obs, naming_id, vote):
+        def mine(v):
+            return v["naming_id"] == naming_id and (v.get("mine") or (v["owner"] or {}).get("id") == 7)
+
+        votes = [v for v in obs.get("votes", []) if not mine(v)]
         if vote:
-            votes.append({"naming_id": naming_id, "confidence": vote, "owner": {"id": 7}})
+            owner = None if self.anonymous else {"id": 7}
+            votes.append({"naming_id": naming_id, "confidence": vote, "owner": owner, "mine": True})
         obs["votes"] = votes
 
     def vote_on_naming(self, key, naming_id, vote, cancelled):
+        if self.lost:
+            raise MOAPIError("namings", None, "lost", outcome_unknown=True)
         for obs in self.observations_by_id.values():
             if any(n["id"] == naming_id for n in obs.get("namings", [])):
                 self.writes.append(("vote", obs["id"], naming_id, vote))

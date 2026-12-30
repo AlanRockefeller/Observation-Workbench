@@ -245,12 +245,16 @@ _TROUBLE = (
     r"|(?:can(?:no|')?t|cannot|can’t) be|not (?:of |from )?this|different (?:specimen|collection|mushroom|fungus)"
     r"|equivocad\w*|incorrect\w*|no (?:coincide|corresponde))"
 )
+# Separators and words share no character, or a run of apostrophes could be split up
+# in exponentially many ways.
+_GAP = r"[^\w'’]+"
+_WORD = r"[\w'’]+"
 _SEQUENCE_TROUBLE = re.compile(
     rf"\bcontamin\w*|\b(?:tube|sample|specimen|lab|label)\s+(?:swap|mix[- ]?up|error|switch)"
     rf"|\bmis-?match\w*|\bmix(?:ed)?[- ]up\b|\bmislabel\w*|\bre-?sequenc\w*"
     rf"|\bwrong (?:tube|sample|specimen|sequence|barcode|dna)\b"
-    rf"|\b{_SEQUENCE}\b(?:\W+[\w'’]+){{0,8}}?\W+{_TROUBLE}"
-    rf"|\b{_TROUBLE}(?:\W+[\w'’]+){{0,5}}?\W+{_SEQUENCE}\b",
+    rf"|\b{_SEQUENCE}\b['’]*(?:{_GAP}{_WORD}){{0,8}}?{_GAP}['’]*{_TROUBLE}"
+    rf"|\b{_TROUBLE}['’]*(?:{_GAP}{_WORD}){{0,5}}?{_GAP}['’]*{_SEQUENCE}\b",
     re.IGNORECASE,
 )
 _BINOMIAL = re.compile(
@@ -343,7 +347,7 @@ def read_discussion(
     result = _Discussion()
     since = _sequenced(subject) or since
     for index, remark in enumerate(subject.remarks):
-        if remark.login.casefold() == AUTOVALIDATOR_LOGIN:
+        if is_autovalidation(remark):
             continue
         if mentions_sequence_trouble(remark.body):
             result.trouble.append(index)

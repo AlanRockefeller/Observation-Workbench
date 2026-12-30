@@ -65,6 +65,7 @@ from observation_workbench.services.dna_vision import (
 )
 from observation_workbench.services.dna_vision_engine import (
     AUTO_REASON,
+    DELETE_WITHIN_SECONDS,
     MANUAL_REASON,
     DNAVisionEngine,
     EngineEvents,
@@ -107,7 +108,6 @@ _IDLE_AHEAD = 20
 # A Vision request can take minutes and the first download longer; neither may hold up
 # quitting the app. An unfinished download is discarded and starts over.
 _ENGINE_POOL = _DaemonTaskPool("dna-vision", max_workers=_WORKERS + 1)
-DELETE_WITHIN_SECONDS = 24 * 60 * 60
 _VERIFY_DELAY_MS = 2000
 _MAX_VERIFICATIONS = 8
 _STALE_SECONDS = 30 * 60  # a prepared one this old is judged again
@@ -288,6 +288,7 @@ class DNAVisionWindow(QMainWindow):
         self.failed = 0
         self.photo_index = 0
         self.shown_at = 0.0
+        self.looking: object | None = None  # the name lookup whose answer is still wanted
         self.unsent: set[_Entry] = set()  # Mushroom Observer IDs still waiting their turn
         self.closed = False
         self.cancelled = threading.Event()
@@ -567,11 +568,11 @@ class DNAVisionWindow(QMainWindow):
     def _catch_up(self, entry: _Entry) -> None:
         """The Identify journal carries on after this window closes. Learn how an ID or
         a correction that was under way ended."""
-        if not entry.is_posted:
-            return
         if not entry.on_inat:
-            if entry.posted_at is None:
-                entry.note = "not confirmed; check it on Mushroom Observer"
+            if (entry.is_posted and entry.posted_at is None) or self._pending(entry):
+                self._unconfirmed(entry)
+            return
+        if not entry.is_posted:
             return
         ref = entry.write_ref or {}
         entry.action_id = int(ref.get("action_id") or 0)
@@ -593,6 +594,21 @@ class DNAVisionWindow(QMainWindow):
             self._save(entry, status=entry.status, write_ref={})
         else:
             entry.note = "not confirmed yet; see Pending actions"
+
+    @staticmethod
+    def _pending(entry: _Entry) -> dict[str, Any]:
+        """What to keep in ``write_ref`` about a Mushroom Observer write that may have
+        gone through: what it was, and what was there before it."""
+        pending = (entry.write_ref or {}).get("pending")
+        return {"pending": pending} if pending else {}
+
+    def _unconfirmed(self, entry: _Entry) -> None:
+        """It may or may not be on Mushroom Observer, so it is the user's to settle."""
+        entry.status = status.NEEDS_REVIEW
+        entry.note = "not confirmed; check it on Mushroom Observer"
+        if entry.parent is None:
+            self._save(entry, status=entry.status)
+        # A linked record's row stays, which keeps it out of runs on that site.
 
     def _begin(self) -> None:
         if self.closed:
@@ -943,12 +959,15 @@ class DNAVisionWindow(QMainWindow):
 
     def _changed(self) -> None:
         """The user dealt with what they stopped for."""
-        if self.automatic:
-            if self.resume_after_change:
-                self._resume()
-            return
         if self.problems:
             self._show(self.problems[0])
+            return
+        if self.automatic:
+            if self.resume_after_change:
+                entry = self.current
+                if self.posting is None and entry and (entry.busy or (entry.mirror and entry.mirror.busy)):
+                    self.posting = entry  # see the change through before the next one
+                self._resume()
             return
         waiting = self._waiting()
         self.idle = not waiting
@@ -969,7 +988,9 @@ class DNAVisionWindow(QMainWindow):
         if main not in self.problems:
             self.problems.append(main)
         if self.automatic:
+            running = not self.paused or self.resume_after_change
             self._pause("Stopped: an ID needs your attention.")
+            self.resume_after_change = running
         self._show(self.problems[0], unasked=True)
         self._redraw_current()
         self._alarm()
@@ -1013,8 +1034,13 @@ class DNAVisionWindow(QMainWindow):
             return
         self._drop_problem(main)
         for entry in (main, main.mirror):
-            if entry is not None and entry.on_inat and entry.busy:
+            if entry is None:
+                continue
+            if entry.on_inat and entry.busy:
                 self.manager.cancel_unposted(entry.undo_id or entry.action_id)
+            elif not entry.on_inat and not entry.busy and entry.is_posted and entry.posted_at is None:
+                self._unconfirmed(entry)
+                self._place(entry)
         self._redraw_current()
         self._after_problem()
 
@@ -1083,9 +1109,9 @@ class DNAVisionWindow(QMainWindow):
         if entry.on_inat:
             self._post_inat(entry, target, plain)
         else:
-            entry.write_ref = {}
+            entry.write_ref = self._pending(entry)
             self._save(entry, status=outcome, name=target.name, taxon_id=target.taxon_id,
-                       write_ref={}, posted_at=None)
+                       write_ref=entry.write_ref, posted_at=None)
             self._mo_write(
                 entry,
                 partial(
@@ -1096,6 +1122,7 @@ class DNAVisionWindow(QMainWindow):
                     reason=AUTO_REASON if entry.automatic and outcome == status.IDENTIFIED else MANUAL_REASON,
                     only_if_new=outcome == status.IDENTIFIED,
                     snapshot=snapshot,
+                    earlier=entry.write_ref.get("pending"),
                 ),
             )
         self._place(entry)
@@ -1112,8 +1139,17 @@ class DNAVisionWindow(QMainWindow):
         return prepared.linked.subject if prepared.linked else None
 
     def _post_inat(self, entry: _Entry, target: Target, plain: bool) -> None:
-        guard = None
+        guard, disagreement = None, None
         if not plain:
+            # A name typed in by hand doesn't know what it would disagree with.
+            subject = self._subject_of(entry)
+            disagreement = target.disagreement or (
+                True
+                if subject is not None
+                and target.taxon_id != subject.current_taxon_id
+                and target.taxon_id in subject.current_ancestry
+                else None
+            )
             guard = IdentificationGuard(
                 skip_dna_barcode=False,
                 skip_if_identified=entry.status == status.IDENTIFIED,
@@ -1124,7 +1160,7 @@ class DNAVisionWindow(QMainWindow):
                 observation_id=entry.obs_id,
                 observation_uuid=entry.uuid,
                 taxon_id=target.taxon_id,
-                disagreement=None if plain else target.disagreement,
+                disagreement=disagreement,
                 guard=guard,
             )
         except ValueError as exc:
@@ -1187,7 +1223,7 @@ class DNAVisionWindow(QMainWindow):
         if old is not None:
             entry.note = f"still {old['name']}: {why}"
         else:
-            old = {"status": outcome, "write_ref": {}, "posted_at": None}
+            old = {"status": outcome, "write_ref": self._pending(entry), "posted_at": None}
         for key, value in old.items():
             setattr(entry, key, value)
         entry.action_id = int((entry.write_ref or {}).get("action_id") or 0)
@@ -1225,6 +1261,17 @@ class DNAVisionWindow(QMainWindow):
             entry.busy = ""  # or cancelling would report back as another failure
             self.manager.cancel_unposted(entry.action_id)
             self._post_failed(entry, _why_refused(action))
+        elif state == "tracking_cancelled" and entry.busy:
+            self._stop_tracking(entry, "never confirmed, and no longer being checked")
+
+    def _stop_tracking(self, entry: _Entry, note: str) -> None:
+        """The user gave up on it under Pending actions. It may have gone through."""
+        then, entry.then = entry.then, None
+        entry.busy, entry.note = "", note
+        self._place(entry)
+        self._redraw(entry)
+        if then is not None:
+            self._replace(entry, then[0])
 
     def _check_later(self, entry: _Entry, action_id: int, state: str) -> None:
         """Read the observation again to learn whether a write landed. Never resends."""
@@ -1271,7 +1318,12 @@ class DNAVisionWindow(QMainWindow):
             try:
                 ref, when = write(), time.time()
             except ReconciliationCancelled:
-                self._save(entry, status=status.NEEDS_REVIEW, write_ref={})
+                self._save(entry, status=status.NEEDS_REVIEW, write_ref=self._pending(entry))
+                raise
+            except MOWriteUncertain as exc:
+                if exc.pending:
+                    entry.write_ref = {"pending": exc.pending}
+                    self._save(entry, write_ref=entry.write_ref)
                 raise
             # Saved here so that closing the window can't lose track of the ID.
             self._save(entry, write_ref=ref, posted_at=when)
@@ -1306,7 +1358,8 @@ class DNAVisionWindow(QMainWindow):
             self._place(entry)
             self._redraw(entry)
             return
-        if target is not None and target.taxon_id == entry.taxon_id:
+        unconfirmed = not entry.on_inat and entry.posted_at is None
+        if target is not None and target.taxon_id == entry.taxon_id and not unconfirmed:
             self.statusBar().showMessage(f"It is already identified as {entry.name}.", 8000)
             return
         if entry.on_inat:
@@ -1369,6 +1422,15 @@ class DNAVisionWindow(QMainWindow):
                 f"The ID couldn’t be deleted: {_why_refused(action)}",
                 partial(self._replace, entry, None),
             )
+        elif state == "tracking_cancelled" and entry.busy:
+            entry.undo_id, entry.write_ref = 0, {"action_id": entry.action_id}
+            self._save(entry, write_ref=entry.write_ref)
+            target = entry.then[0] if entry.then else None
+            if target is not None:
+                self._undone(entry, "the old ID may still show as withdrawn", target)
+                return
+            entry.then = None
+            self._stop_tracking(entry, "the deletion was never confirmed; check it on iNaturalist")
 
     def _undone(self, entry: _Entry, note: str, target: Target | None = None) -> None:
         """The old ID is out of the way. A given ``target`` means that it isn't."""
@@ -1390,21 +1452,37 @@ class DNAVisionWindow(QMainWindow):
     def _replace_mo(self, entry: _Entry, target: Target | None) -> None:
         ref = dict(entry.write_ref or {})
         if not ref.get("naming_id"):
+            if target is not None:
+                # Posting reads the observation first, and settles the earlier attempt.
+                self._post(entry, target, status.CORRECTED)
+                return
             self._tell("This ID was never confirmed. Open the observation to check it there first.")
             return
         recent = time.time() - float(entry.posted_at or 0) < DELETE_WITHIN_SECONDS
-        entry.busy = "removing the old name…"
+        # The user can change their mind until the old name is gone.
+        entry.busy, entry.then = "removing the old name…", (target,)
         self._place(entry)
         self._redraw(entry)
+
+        def work() -> str:
+            left = self.namer.remove(entry.obs_id, ref, recent=recent, cancelled=self.cancelled.is_set)
+            # Saved here so that closing the window can't leave the old name on record.
+            replacing = bool(entry.then and entry.then[0] is not None)
+            self._save(
+                entry,
+                status=status.NEEDS_REVIEW if replacing else status.REMOVED,
+                write_ref={},
+                posted_at=None,
+            )
+            return left
+
         self._run(
-            self.writes,
-            partial(self.namer.remove, entry.obs_id, ref, recent=recent, cancelled=self.cancelled.is_set),
-            lambda left: self._undone(entry, left, target),
-            partial(self._mo_undo_failed, entry, target),
+            self.writes, work, partial(self._undone, entry), partial(self._mo_undo_failed, entry)
         )
 
-    def _mo_undo_failed(self, entry: _Entry, target: Target | None, exc: Exception) -> None:
-        entry.busy, entry.note = "", str(exc)
+    def _mo_undo_failed(self, entry: _Entry, exc: Exception) -> None:
+        target = entry.then[0] if entry.then else None
+        entry.busy, entry.then, entry.note = "", None, str(exc)
         self._place(entry)
         self._redraw(entry)
         if not isinstance(exc, ReconciliationCancelled):
@@ -1444,6 +1522,9 @@ class DNAVisionWindow(QMainWindow):
         if not name:
             if mirror is not None:
                 mirror.goal, mirror.ticket = "", mirror.ticket + 1
+                if not live and mirror.busy:  # looking up a name that isn't wanted now
+                    mirror.busy, mirror.note = "", ""
+                    self._place(entry)
             if live:
                 self._replace(mirror, None)
             return
@@ -1476,7 +1557,8 @@ class DNAVisionWindow(QMainWindow):
                 return
             mirror.busy = ""
             mine = [r.name for r in subject.my_identifications]
-            if any(same_name(n, name) for n in mine):
+            # An unconfirmed one of ours goes on to be settled, so that it can be undone.
+            if any(same_name(n, name) for n in mine) and not self._pending(mirror):
                 mirror.status, mirror.note = status.ALREADY, ""
                 if not self.store.known_ids(mirror.source, mirror.account, [mirror.obs_id]):
                     self._save(mirror, status=status.ALREADY)
@@ -1569,6 +1651,7 @@ class DNAVisionWindow(QMainWindow):
         """Use a name the user picked, whatever was there before."""
         if not self._account_ok():
             return
+        self.looking = None
         self._drop_problem(entry)
         if entry.is_posted:
             self._replace(entry, target)
@@ -1608,8 +1691,12 @@ class DNAVisionWindow(QMainWindow):
             return
         self._look_away()
         self._tell(f"Looking up {name}…")
+        looking = self.looking = object()
 
         def found(result: tuple[Target | None, str]) -> None:
+            if self.looking is not looking:
+                return  # the user did something else meanwhile
+            self.looking = None
             target, problem = result
             if target is None:
                 self._tell(problem)
@@ -1628,6 +1715,7 @@ class DNAVisionWindow(QMainWindow):
         entry = self.current
         if self._just_moved_on() or entry is None or not self.skip_button.isEnabled():
             return
+        self.looking = None
         self._drop_problem(entry)
         entry.status, entry.note = status.SKIPPED, ""
         self._save(entry, status=status.SKIPPED)
@@ -1654,6 +1742,7 @@ class DNAVisionWindow(QMainWindow):
             ),
         )
         if answer == QMessageBox.StandardButton.Yes:
+            self.looking = None
             self._drop_problem(entry)
             self._replace(entry, None)
             self._sync_linked(entry, "")
@@ -1816,6 +1905,9 @@ class DNAVisionWindow(QMainWindow):
                 self._item_clicked(item)
             return
         changed = self.current is not entry
+        if changed and self.looking is not None:
+            self.looking = None
+            self._tell(f"The name for #{self.current.obs_id} wasn’t used, because you moved on.")
         self.current = entry
         self.opening = 0
         item = self.items.get(entry.obs_id)
@@ -2140,7 +2232,7 @@ class DNAVisionWindow(QMainWindow):
         for pool in (self.reads, self.photos, self.writes):
             retire_pool(pool)
         for entry in tuple(self.unsent):  # dropped with the pool's queue
-            self._save(entry, status=status.NEEDS_REVIEW, write_ref={})
+            self._save(entry, status=status.NEEDS_REVIEW, write_ref=self._pending(entry))
         super().closeEvent(event)
 
 

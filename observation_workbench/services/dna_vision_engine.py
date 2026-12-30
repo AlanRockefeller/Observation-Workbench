@@ -296,7 +296,8 @@ def subject_from_inat(
             login=ident.user_login,
             when=ident.created_at,
             body=ident.body,
-            name=ident.taxon.display_name if ident.taxon else "Unknown",
+            # Compared with other names, so never the common name.
+            name=(ident.taxon.full_name or ident.taxon.name) if ident.taxon else "Unknown",
             taxon_id=ident.taxon.taxon_id if ident.taxon else 0,
             ancestry=_ids(ident.taxon.ancestry) if ident.taxon else (),
             current=ident.current,
@@ -727,6 +728,7 @@ class DNAVisionEngine:
         self._linked_records: dict[int, Subject] = {}
         self._linked_lock = threading.Lock()
         self._vision_lock = threading.Lock()
+        self._asking: dict[tuple[str, int], threading.Lock] = {}
 
     def restart(self) -> None:
         """Walk the list again from the start, for what was added meanwhile."""
@@ -983,6 +985,13 @@ class DNAVisionEngine:
     ) -> dict[str, Any]:
         """Vision's answer: ours from before, one it kept, or a new one."""
         source = source or self.site.source
+        with self._vision_lock:
+            asking = self._asking.setdefault((source, obs_id), threading.Lock())
+        # Two observations can be linked to the same record. Ask about it only once.
+        with asking:
+            return self._ask_vision(source, obs_id, cancelled)
+
+    def _ask_vision(self, source: str, obs_id: int, cancelled: Cancelled) -> dict[str, Any]:
         stored = self.store.vision_answer(source, obs_id)
         if stored is not None:
             return stored
@@ -1080,6 +1089,7 @@ def _explain(exc: BaseException) -> str:
 # ---------------------------------------------------------------------------
 
 MO_VOTE = 3.0  # "I'd Call It That"
+DELETE_WITHIN_SECONDS = 24 * 60 * 60  # an older ID is withdrawn, not deleted
 AUTO_REASON = (
     "ITS barcode compared with MycoMap's validated sequences, and photos with MycoMap Vision"
 )
@@ -1091,7 +1101,15 @@ class MOAlreadyNamed(RuntimeError):
 
 
 class MOWriteUncertain(RuntimeError):
-    """The request may have reached Mushroom Observer. Never repeat it blindly."""
+    """The request may have reached Mushroom Observer. Never repeat it blindly.
+
+    ``pending`` says what was tried and what was there before it, for
+    :meth:`MONamer.apply` to pick up from.
+    """
+
+    def __init__(self, message: str, pending: Mapping[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.pending = dict(pending or {})
 
 
 def _accepted(payload: Mapping[str, Any]) -> bool:
@@ -1141,14 +1159,50 @@ class MONamer:
                 return _float(vote.get("confidence"))
         return 0.0
 
-    def _vote_landed(self, state: Mapping[str, Any], naming_id: int) -> bool:
-        """MO hides who cast an anonymous vote, so one of those may be ours."""
-        return self._my_vote(state, naming_id) >= MO_VOTE or any(
-            _int(vote.get("naming_id")) == naming_id
-            and not isinstance(vote.get("owner"), dict)
-            and _float(vote.get("confidence")) >= MO_VOTE
-            for vote in _dicts(state.get("votes"))
+    @staticmethod
+    def _anonymous_vote(state: Mapping[str, Any], naming_id: int) -> float:
+        """The highest vote whose owner MO hides. It may or may not be ours."""
+        return max(
+            (
+                _float(vote.get("confidence"))
+                for vote in _dicts(state.get("votes"))
+                if _int(vote.get("naming_id")) == naming_id
+                and not _int(_dict(vote.get("owner")).get("id"))
+            ),
+            default=0.0,
         )
+
+    def _is_mine(self, naming: Mapping[str, Any]) -> bool:
+        return _int(_dict(naming.get("owner")).get("id")) == self._user_id
+
+    def _landed(self, state: Mapping[str, Any], naming: Mapping[str, Any], *, proposed: bool) -> bool:
+        """Only a vote that is certainly ours counts: one with our name on it, or an
+        anonymous one on the name that we have just proposed ourselves."""
+        naming_id = _int(naming.get("id"))
+        if not naming_id:
+            return False
+        if self._my_vote(state, naming_id) >= MO_VOTE:
+            return True
+        return (
+            proposed
+            and self._is_mine(naming)
+            and self._anonymous_vote(state, naming_id) >= MO_VOTE
+        )
+
+    def _settle_earlier(
+        self, obs_id: int, state: Mapping[str, Any], earlier: Mapping[str, Any], cancelled: Cancelled
+    ) -> None:
+        """Take back an unconfirmed name before another one is given."""
+        naming = self._naming(state, name_id=_int(earlier.get("name_id")))
+        if not naming:
+            return
+        ref = {
+            "naming_id": _int(naming.get("id")),
+            "created": bool(earlier.get("created")) and self._is_mine(naming),
+            "previous_vote": earlier.get("previous_vote"),
+        }
+        recent = time.time() - _float(earlier.get("at")) < DELETE_WITHIN_SECONDS
+        self.remove(obs_id, ref, recent=recent, cancelled=cancelled)
 
     def _my_other_names(self, state: Mapping[str, Any], name_id: int) -> list[str]:
         subject = subject_from_mo(state, self._user_id)
@@ -1163,18 +1217,30 @@ class MONamer:
         reason: str,
         only_if_new: bool = False,
         snapshot: Mapping[str, Any] | None = None,
+        earlier: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Vote for a name, proposing it first if nobody has.
 
         ``only_if_new`` refuses when this account named the observation already.
         ``snapshot`` is the observation as read a short while ago, before any write.
+        ``earlier`` is the ``pending`` of an attempt that couldn't be confirmed.
         """
         state = snapshot or self._state(obs_id, cancelled)
         naming = self._naming(state, name_id=name_id)
         naming_id = _int(naming.get("id"))
         before = self._my_vote(state, naming_id) if naming_id else 0.0
+        # What undoing it has to bring back.
+        undo = {"created": not naming_id, "previous_vote": before}
+        if earlier and _int(earlier.get("name_id")) != name_id:
+            self._settle_earlier(obs_id, state, earlier, cancelled)
+        elif earlier:
+            # What is there now may be that attempt's own doing.
+            undo = {
+                "created": bool(earlier.get("created")) and (not naming_id or self._is_mine(naming)),
+                "previous_vote": _float(earlier.get("previous_vote")),
+            }
         if naming_id and before >= MO_VOTE:
-            return {"naming_id": naming_id, "created": False, "previous_vote": before, "unchanged": True}
+            return {"naming_id": naming_id, **undo, "unchanged": True}
         if only_if_new and (others := self._my_other_names(state, name_id)):
             raise MOAlreadyNamed(f"You already named this {others[0]}")
         try:
@@ -1186,19 +1252,19 @@ class MONamer:
                 )
             made = naming_id or _only_id(answer)
             if made and _accepted(answer):
-                return {"naming_id": made, "created": not naming_id, "previous_vote": before}
+                return {"naming_id": made, **undo}
         except MOAPIError as exc:
             if not exc.outcome_unknown:
                 raise
         # This read finishes even if the window closed meanwhile.
         after = self._read_back(obs_id)
         landed = self._naming(after, name_id=name_id) if after else {}
-        landed_id = _int(landed.get("id"))
-        if not landed_id or not self._vote_landed(after or {}, landed_id):
+        if not self._landed(after or {}, landed, proposed=not naming_id):
             raise MOWriteUncertain(
-                f"Couldn't confirm the name on Mushroom Observer #{obs_id}. Check it there before trying again."
+                f"Couldn't confirm the name on Mushroom Observer #{obs_id}. Check it there before trying again.",
+                {"name_id": name_id, "at": time.time(), **undo},
             )
-        return {"naming_id": landed_id, "created": not naming_id, "previous_vote": before}
+        return {"naming_id": _int(landed.get("id")), **undo}
 
     def remove(self, obs_id: int, ref: Mapping[str, Any], *, recent: bool, cancelled: Cancelled) -> str:
         """Undo :meth:`apply`. Returns what was left behind, if anything."""
@@ -1223,7 +1289,10 @@ class MONamer:
         ):
             return left
         after = self._read_back(obs_id)
-        if after is None or self._my_vote(after, naming_id) > previous:
+        # An anonymous vote above that may still be ours.
+        if after is None or previous < max(
+            self._my_vote(after, naming_id), self._anonymous_vote(after, naming_id)
+        ):
             raise MOWriteUncertain(
                 f"Couldn't confirm the old name is gone from Mushroom Observer #{obs_id}."
             )
