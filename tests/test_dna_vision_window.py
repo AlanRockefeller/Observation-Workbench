@@ -282,8 +282,9 @@ class INatWindowTests(WindowCase):
         self.assertIn("before a new one was posted", entry.note)
 
     def test_an_unfinished_deletion_is_taken_up_again(self):
-        for state in ("failed_retryable", "ambiguous"):
-            with self.subTest(state):
+        same = Target(MUSCARIA["id"], MUSCARIA["name"])
+        for state, target in (("failed_retryable", WRONG), ("ambiguous", WRONG), ("ambiguous", same)):
+            with self.subTest(state, target=target.name):
                 window = self.start({1: GOOD}, observation(1, its(1)))
                 self.until(lambda: self.settled(window))
                 with mock.patch.object(window, "_dispatch"):
@@ -299,9 +300,9 @@ class INatWindowTests(WindowCase):
                 self.until(lambda: self.settled(again))
                 again._item_clicked(again.items[1])
                 self.until(lambda: again.current is again.entries[1])
-                again._replace(again.entries[1], WRONG)
+                again._replace(again.entries[1], target)
                 self.until(lambda: self.settled(again))
-                self.assertEqual(self.inat.mine(1), [("Amanita pantherina", True)])
+                self.assertEqual(self.inat.mine(1), [(target.name, True)])
                 again.close()
                 self.store._conn.execute("DELETE FROM reviewed_inat")
                 self.store._conn.commit()

@@ -617,10 +617,13 @@ class DNAVisionWindow(QMainWindow):
 
     @staticmethod
     def _in_doubt(entry: _Entry) -> bool:
-        """Whether its name is on Mushroom Observer isn't known, so asking for the same
-        name again is a real request."""
-        removing = (entry.write_ref or {}).get("removing")
-        return not entry.on_inat and not entry.busy and bool(removing or entry.posted_at is None)
+        """Whether its name is still there isn't known, so asking for the same name again
+        is a real request."""
+        if entry.busy:
+            return False
+        if entry.on_inat:
+            return bool(entry.undo_id)  # a deletion left over from an earlier session
+        return bool((entry.write_ref or {}).get("removing")) or entry.posted_at is None
 
     def _unconfirmed(self, entry: _Entry) -> None:
         """It may or may not be on Mushroom Observer, so it is the user's to settle."""
