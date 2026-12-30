@@ -281,6 +281,31 @@ class INatWindowTests(WindowCase):
         self.assertEqual((entry.status, row.status), (status.NEEDS_REVIEW, status.NEEDS_REVIEW))
         self.assertIn("before a new one was posted", entry.note)
 
+    def test_an_unfinished_deletion_is_taken_up_again(self):
+        for state in ("failed_retryable", "ambiguous"):
+            with self.subTest(state):
+                window = self.start({1: GOOD}, observation(1, its(1)))
+                self.until(lambda: self.settled(window))
+                with mock.patch.object(window, "_dispatch"):
+                    window._replace(window.entries[1], WRONG)
+                undo = window.entries[1].undo_id
+                window.close()
+                self.db.transition_identify_action(undo, ("queued",), "submitting")
+                self.db.transition_identify_action(undo, ("submitting",), state)
+                if state == "ambiguous":  # it did go through
+                    self.inat.observations[1]["identifications"].pop()
+                again = self.build("inat", INatSite(self.inat, LOGIN, lambda: "jwt"), self.seen)
+                self.assertEqual(again.entries[1].undo_id, undo)
+                self.until(lambda: self.settled(again))
+                again._item_clicked(again.items[1])
+                self.until(lambda: again.current is again.entries[1])
+                again._replace(again.entries[1], WRONG)
+                self.until(lambda: self.settled(again))
+                self.assertEqual(self.inat.mine(1), [("Amanita pantherina", True)])
+                again.close()
+                self.store._conn.execute("DELETE FROM reviewed_inat")
+                self.store._conn.commit()
+
     def test_giving_up_on_an_unconfirmed_id_frees_the_run(self):
         window = self.start({i: GOOD for i in (1, 2)}, *(observation(i, its(i)) for i in (1, 2)))
         self.until(lambda: window.posting)
@@ -495,6 +520,21 @@ class MOWindowTests(WindowCase):
         row = self.store.get("mo", LOGIN, 1)
         self.assertEqual((self.names(), row.status), ([], status.NEEDS_REVIEW))
         self.assertEqual((row.write_ref, row.posted_at), ({}, None))
+
+    def test_an_unconfirmed_removal_is_remembered(self):
+        window = self.start()
+        self.until(lambda: self.settled(window))
+        self.mo.drop_answer = self.mo.down = True
+        window._replace(window.entries[1], None)
+        self.until(lambda: window.problems)
+        window.close()
+        self.mo.drop_answer = self.mo.down = False
+        again = self.start()
+        self.assertIn("wasn’t confirmed", again.entries[1].note)
+        self.until(lambda: self.settled(again))
+        again._replace(again.entries[1], None)
+        self.until(lambda: self.settled(again))
+        self.assertEqual((self.names(), again.entries[1].status), ([], status.REMOVED))
 
     def unconfirmed(self):
         """The name goes through, but neither the answer nor the check arrives."""

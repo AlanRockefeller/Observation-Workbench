@@ -397,6 +397,20 @@ class MONamerTests(unittest.TestCase):
         self.namer.remove(1, ref, recent=True, cancelled=running)
         self.assertEqual(self.mo.observations_by_id[1]["namings"], [])
 
+    def test_a_name_that_went_through_earlier_keeps_its_time(self):
+        pending = {**self.unconfirmed(), "at": 1000.0}
+        self.assertEqual(self.apply(earlier=pending)["at"], 1000.0)
+        # Sent now, if it hadn't gone through.
+        self.mo.observations_by_id[1].update(namings=[], votes=[])
+        self.assertGreater(self.apply(earlier=pending)["at"], 1000.0)
+
+    def test_a_negative_vote_can_be_restored(self):
+        self.someone_elses_name((-1.0, {"id": 7}))
+        ref = self.apply()
+        self.mo.drop_answer = True
+        self.namer.remove(1, ref, recent=True, cancelled=running)
+        self.assertEqual(self.mo.writes[-1], ("vote", 1, 5, -1.0))
+
     def test_another_name_replaces_an_unconfirmed_one(self):
         self.mo.name_records.append(mo_name(21, "Amanita pantherina"))
         self.namer.apply(1, 21, running, reason="DNA", earlier=self.unconfirmed())

@@ -571,6 +571,8 @@ class DNAVisionWindow(QMainWindow):
         if not entry.on_inat:
             if (entry.is_posted and entry.posted_at is None) or self._pending(entry):
                 self._unconfirmed(entry)
+            elif entry.is_posted and (entry.write_ref or {}).get("removing"):
+                entry.note = "taking it back wasn’t confirmed; check it on Mushroom Observer"
             return
         if not entry.is_posted:
             return
@@ -1184,12 +1186,19 @@ class DNAVisionWindow(QMainWindow):
         self._dispatch(entry, entry.action_id)
 
     def _dispatch(self, entry: _Entry, action_id: int) -> None:
+        # The journal hands back an unfinished action rather than queue it twice. One
+        # that is known not to have been applied can simply be sent again.
+        self.manager.retry_definite_failure(action_id)
         _sent, rejected = self.manager.request_dispatch_actions_with_results((action_id,))
-        # A duplicate of an ID that is already on its way isn't "queued" any more.
-        if rejected and (self._journal(entry.obs_id, action_id) or {}).get("state") == "queued":
+        if not rejected:
+            return
+        state = str((self._journal(entry.obs_id, action_id) or {}).get("state") or "")
+        if state in {"queued", "failed_retryable"}:
             self._problem(
                 entry, rejected[0].reason, partial(self._dispatch, entry, action_id)
             )
+        elif state in {"submitted_unverified", "ambiguous"}:
+            self._check_later(entry, action_id, state)
 
     def _journal(self, obs_id: int, action_id: int) -> dict[str, Any] | None:
         return next(
@@ -1328,7 +1337,9 @@ class DNAVisionWindow(QMainWindow):
         def work() -> tuple[dict[str, Any], float]:
             unsent.discard(entry)
             try:
-                ref, when = write(), time.time()
+                ref = write()
+                # A name found to have gone through earlier keeps its own time.
+                when = float(ref.get("at") or time.time())
             except ReconciliationCancelled:
                 self._save(entry, status=status.NEEDS_REVIEW, write_ref=self._pending(entry))
                 raise
@@ -1493,7 +1504,13 @@ class DNAVisionWindow(QMainWindow):
         self._redraw(entry)
 
         def work() -> str:
-            left = self.namer.remove(entry.obs_id, ref, recent=recent, cancelled=self.cancelled.is_set)
+            try:
+                left = self.namer.remove(entry.obs_id, ref, recent=recent, cancelled=self.cancelled.is_set)
+            except MOWriteUncertain:
+                # It can be taken back again, whether or not it is still there.
+                entry.write_ref = {**ref, "removing": True}
+                self._save(entry, write_ref=entry.write_ref)
+                raise
             # Saved here so that closing the window can't leave the old name on record.
             replacing = bool(entry.then and entry.then[0] is not None)
             self._save(

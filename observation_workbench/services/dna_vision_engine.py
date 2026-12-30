@@ -13,6 +13,7 @@ from __future__ import annotations
 import html
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -1169,7 +1170,7 @@ class MONamer:
                 if _int(vote.get("naming_id")) == naming_id
                 and not _int(_dict(vote.get("owner")).get("id"))
             ),
-            default=0.0,
+            default=-math.inf,  # below any vote, as those can be negative
         )
 
     def _is_mine(self, naming: Mapping[str, Any]) -> bool:
@@ -1238,6 +1239,8 @@ class MONamer:
             undo = {
                 "created": bool(earlier.get("created")) and (not naming_id or self._is_mine(naming)),
                 "previous_vote": _float(earlier.get("previous_vote")),
+                # When it was made, which decides whether it may still be deleted.
+                "at": _float(earlier.get("at")) if naming_id else time.time(),
             }
         if naming_id and before >= MO_VOTE:
             return {"naming_id": naming_id, **undo, "unchanged": True}
@@ -1262,7 +1265,7 @@ class MONamer:
         if not self._landed(after or {}, landed, proposed=not naming_id):
             raise MOWriteUncertain(
                 f"Couldn't confirm the name on Mushroom Observer #{obs_id}. Check it there before trying again.",
-                {"name_id": name_id, "at": time.time(), **undo},
+                {"name_id": name_id, "at": time.time(), **undo},  # an earlier "at" stands
             )
         return {"naming_id": _int(landed.get("id")), **undo}
 

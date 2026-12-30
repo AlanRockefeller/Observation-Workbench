@@ -272,8 +272,9 @@ def is_autovalidation(remark: Remark) -> bool:
     if remark.is_identification or remark.login.casefold() != AUTOVALIDATOR_LOGIN:
         return False
     body = remark.body.strip()
+    # "Sequence contaminated" has the shape of a name too.
     return AUTOVALIDATION_COMMENT_MARKER in body.casefold() or bool(
-        _ONLY_A_NAME.fullmatch(body)
+        _ONLY_A_NAME.fullmatch(body) and not mentions_sequence_trouble(body)
     )
 
 

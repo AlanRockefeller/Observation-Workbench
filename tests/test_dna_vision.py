@@ -155,6 +155,8 @@ class DiscussionTests(unittest.TestCase):
         warned = score(subject(VALIDATED, Remark("stevilkinevil", "", "This sequence is contaminated")))
         self.assertFalse(warned.automatic(CUTOFF))
         self.assertTrue(score(subject(VALIDATED)).automatic(CUTOFF))
+        for body in ("Sequence contaminated", "Barcode mismatch"):
+            self.assertFalse(is_autovalidation(Remark("stevilkinevil", "", body)), body)
 
     def test_a_run_of_apostrophes_is_read_quickly(self):
         began = time.monotonic()
