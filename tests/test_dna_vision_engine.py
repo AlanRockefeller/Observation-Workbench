@@ -363,6 +363,14 @@ class MONamerTests(unittest.TestCase):
         with self.assertRaises(MOWriteUncertain):
             self.apply()
 
+    def test_a_hidden_earlier_vote_is_not_dropped_silently(self):
+        self.someone_elses_name((2.0, None))
+        ref = self.apply()
+        self.assertIn("anonymously", self.namer.remove(1, ref, recent=True, cancelled=running))
+        # With nothing hidden there is nothing to say.
+        self.someone_elses_name((2.0, {"id": 99}))
+        self.assertEqual(self.namer.remove(1, self.apply(), recent=True, cancelled=running), "")
+
     def test_an_anonymous_account_can_still_confirm_its_own_proposal(self):
         self.mo.anonymous = self.mo.drop_answer = True
         self.assertTrue(self.apply()["created"])

@@ -1234,7 +1234,9 @@ class MONamer:
         naming_id = _int(naming.get("id"))
         before = self._my_vote(state, naming_id) if naming_id else 0.0
         # What undoing it has to bring back.
-        undo = {"created": not naming_id, "previous_vote": before}
+        undo: dict[str, Any] = {"created": not naming_id, "previous_vote": before}
+        if naming_id and not before and self._anonymous_vote(state, naming_id) > 0:
+            undo["hidden_votes"] = True  # one of them may be ours
         if earlier and _int(earlier.get("name_id")) != name_id:
             self._settle_earlier(obs_id, state, earlier, cancelled)
         elif earlier:
@@ -1242,6 +1244,7 @@ class MONamer:
             undo = {
                 "created": bool(earlier.get("created")) and (not naming_id or self._is_mine(naming)),
                 "previous_vote": _float(earlier.get("previous_vote")),
+                "hidden_votes": bool(earlier.get("hidden_votes")),
                 # When it was made, which decides whether it may still be deleted.
                 "at": _float(earlier.get("at")) if naming_id else time.time(),
             }
@@ -1292,6 +1295,11 @@ class MONamer:
             )
         elif ref.get("created"):
             left = "The old name is over a day old, so only your vote was removed."
+        elif ref.get("hidden_votes"):
+            left = (
+                "Your vote was removed. If you had voted for this name anonymously before, "
+                "that vote is gone too, as Mushroom Observer doesn't say whose those are."
+            )
         if self._send(
             lambda: self._client.vote_on_naming(self._key, naming_id, previous, cancelled)
         ):

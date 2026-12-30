@@ -202,6 +202,7 @@ class _Entry:
     parent: _Entry | None = None
     mirror: _Entry | None = None
     ticket: int = 0  # the latest name lookup for a linked record
+    looking_up: bool = False  # and whether it is still under way
     goal: str = ""  # the name a linked record is getting, until that fails
     written: bool = False  # something was sent, so the record as read is out of date
     # Why the last write failed, and how to have another go.
@@ -209,6 +210,11 @@ class _Entry:
     retry: Callable[[], None] | None = None
     loading: bool = False
     retry_post: Callable[[], None] | None = None
+
+    @property
+    def under_way(self) -> bool:
+        """Something is being, or about to be, sent for this one or its linked record."""
+        return any(e.busy or e.looking_up for e in (self, self.mirror) if e is not None)
 
     @property
     def is_posted(self) -> bool:
@@ -881,7 +887,7 @@ class DNAVisionWindow(QMainWindow):
     def _posting_settled(self) -> None:
         """Both sites have answered for the one on screen."""
         entry = self.posting
-        if self.closed or entry is None or entry.busy or (entry.mirror and entry.mirror.busy):
+        if self.closed or entry is None or entry.under_way:
             return
         self.posting = None
         self._advance()
@@ -988,7 +994,7 @@ class DNAVisionWindow(QMainWindow):
         if self.automatic:
             if self.resume_after_change:
                 entry = self.current
-                if self.posting is None and entry and (entry.busy or (entry.mirror and entry.mirror.busy)):
+                if self.posting is None and entry and entry.under_way:
                     self.posting = entry  # see the change through before the next one
                 self._resume()
             return
@@ -1591,7 +1597,7 @@ class DNAVisionWindow(QMainWindow):
         live = mirror is not None and mirror.is_posted
         if not name:
             if mirror is not None:
-                mirror.goal, mirror.ticket = "", mirror.ticket + 1
+                mirror.goal, mirror.ticket, mirror.looking_up = "", mirror.ticket + 1, False
                 if not live and mirror.busy:  # looking up a name that isn't wanted now
                     mirror.busy, mirror.note = "", ""
                     self._place(entry)
@@ -1619,9 +1625,11 @@ class DNAVisionWindow(QMainWindow):
             if ticket != mirror.ticket:
                 return
             subject, target, problem = result
+            mirror.looking_up = False
             mirror.uuid, mirror.automatic = subject.uuid, automatic
             if live:
                 self._replace(mirror, target)
+                self._place(entry)
                 if target is None:
                     self._tell(f"{problem}, so your ID on {mirror.where} is being removed.")
                 return
@@ -1652,6 +1660,7 @@ class DNAVisionWindow(QMainWindow):
             # Looked up while it was being prepared.
             found((linked.subject, linked.target, linked.problem))
             return
+        mirror.looking_up = True  # the run waits for this too
         if not live:
             mirror.busy, mirror.note = "looking up the name…", ""
         self._place(entry)
@@ -1669,7 +1678,7 @@ class DNAVisionWindow(QMainWindow):
                 return
             if not live:
                 mirror.busy = ""
-            mirror.goal = ""
+            mirror.goal, mirror.looking_up = "", False
             mirror.note = f"not {'changed' if live else 'identified'}: {exc}"
             self._place(entry)
             self._problem(mirror, str(exc), partial(self._sync_linked, entry, name, asked=asked))

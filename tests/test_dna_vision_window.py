@@ -798,6 +798,28 @@ class LinkedWindowTests(WindowCase):
         self.until(lambda: self.settled(window))
         self.assertEqual(self.mo_names(), ["Amanita muscaria"])
 
+    def test_the_run_waits_for_the_correction_of_the_copy(self):
+        window = self.start("inat")
+        self.until(lambda: self.settled(window))
+        entry, gate = window.entries[500], threading.Event()
+        self.addCleanup(gate.set)
+        load = window.engine.other.load_linked
+        window.engine.other.load_linked = lambda *a: gate.wait(10) and load(*a)
+        window._show(entry)
+        window._toggle_run()
+        window._look_away()
+        with mock.patch.object(window, "_advance") as advance:
+            window._apply(entry, WRONG)
+            self.until(lambda: not entry.busy and self.inat.mine(500) == [("Amanita pantherina", True)])
+            for _ in range(20):
+                self.app.processEvents()
+            self.assertIs(window.posting, entry)  # the copy's name is still being looked up
+            advance.reset_mock()
+            gate.set()
+            self.until(lambda: window.posting is None)
+            advance.assert_called()
+        self.assertEqual(self.mo_names(), ["Amanita pantherina"])
+
     def test_a_refused_correction_of_the_copy_can_be_asked_for_again(self):
         window = self.start("mo")
         self.until(lambda: self.settled(window))
