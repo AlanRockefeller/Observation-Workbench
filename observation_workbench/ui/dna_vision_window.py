@@ -578,9 +578,11 @@ class DNAVisionWindow(QMainWindow):
         entry.action_id = int(ref.get("action_id") or 0)
         undo = self._journal(entry.obs_id, int(ref.get("undo_id") or 0))
         if undo and undo.get("state") == "confirmed":
-            entry.status, entry.posted_at, entry.write_ref = status.NEEDS_REVIEW, None, {}
-            entry.note = "your old ID was deleted, but the window closed before a new one was posted"
-            self._save(entry, status=entry.status, posted_at=None, write_ref={})
+            self._gone(entry)
+            return
+        if undo and undo.get("state") not in {"cancelled", "failed_terminal", "tracking_cancelled"}:
+            entry.undo_id = int(ref["undo_id"])
+            entry.note = "deleting it isn’t confirmed yet; see Pending actions"
             return
         if entry.posted_at is not None:
             return
@@ -594,6 +596,15 @@ class DNAVisionWindow(QMainWindow):
             self._save(entry, status=entry.status, write_ref={})
         else:
             entry.note = "not confirmed yet; see Pending actions"
+
+    def _gone(self, entry: _Entry, note: str = "") -> None:
+        """The ID was taken back, and nothing takes its place now."""
+        replacing = (entry.write_ref or {}).get("replacing")
+        if replacing:
+            note = "your old ID was deleted, but the window closed before a new one was posted"
+        entry.status = status.NEEDS_REVIEW if replacing else status.REMOVED
+        entry.note, entry.posted_at, entry.action_id, entry.write_ref = note, None, 0, {}
+        self._save(entry, status=entry.status, write_ref={}, posted_at=None)
 
     @staticmethod
     def _pending(entry: _Entry) -> dict[str, Any]:
@@ -1284,9 +1295,10 @@ class DNAVisionWindow(QMainWindow):
 
             def again() -> None:
                 # Every way of sending it again reads the observation first.
-                self.manager.cancel(action_id)
                 if undoing:
                     entry.undo_id = 0
+                self.manager.cancel(action_id)
+                if undoing:
                     self._replace(entry, then[0] if then else None)
                 elif entry.retry_post is not None:
                     entry.retry_post()
@@ -1355,6 +1367,8 @@ class DNAVisionWindow(QMainWindow):
         if entry.busy:
             entry.then = (target,)
             entry.note = "will change as soon as the first ID is confirmed"
+            if entry.undo_id:
+                self._save_undo(entry)
             self._place(entry)
             self._redraw(entry)
             return
@@ -1392,12 +1406,21 @@ class DNAVisionWindow(QMainWindow):
             taxon_id=entry.taxon_id,
         )
         entry.undo_id, entry.then, entry.checks = result.action_id, (target,), 0
-        entry.write_ref = {"action_id": action_id, "undo_id": entry.undo_id}
-        self._save(entry, write_ref=entry.write_ref)
+        entry.action_id = action_id
+        self._save_undo(entry)
         entry.busy = "deleting the old ID…" if recent else "withdrawing the old ID…"
         self._place(entry)
         self._redraw(entry)
         self._dispatch(entry, entry.undo_id)
+
+    def _save_undo(self, entry: _Entry) -> None:
+        """Enough for the next session to finish the correction's bookkeeping."""
+        entry.write_ref = {
+            "action_id": entry.action_id,
+            "undo_id": entry.undo_id,
+            "replacing": bool(entry.then and entry.then[0] is not None),
+        }
+        self._save(entry, write_ref=entry.write_ref)
 
     def _undo_changed(self, entry: _Entry, action: dict[str, Any]) -> None:
         state = str(action.get("state") or "")
@@ -1405,6 +1428,13 @@ class DNAVisionWindow(QMainWindow):
             self._undone(entry, "")
         elif state in {"submitted_unverified", "ambiguous"}:
             self._check_later(entry, entry.undo_id, state)
+        elif not entry.busy and state in {"failed_terminal", "cancelled", "tracking_cancelled"}:
+            # Left over from an earlier session, or no longer waited for.
+            entry.undo_id, entry.write_ref = 0, {"action_id": entry.action_id}
+            entry.note = "the ID wasn’t deleted; check it on iNaturalist"
+            self._save(entry, write_ref=entry.write_ref)
+            self._place(entry)
+            self._redraw(entry)
         elif state in {"failed_terminal", "failed_retryable", "cancelled"} and entry.busy:
             target = entry.then[0] if entry.then else None
             undo_id, entry.undo_id = entry.undo_id, 0
@@ -1443,9 +1473,7 @@ class DNAVisionWindow(QMainWindow):
             entry.note = note
             self._place(entry)
             return
-        entry.status, entry.note, entry.posted_at = status.REMOVED, note, None
-        entry.action_id, entry.write_ref = 0, {}
-        self._save(entry, status=status.REMOVED, write_ref={}, posted_at=None)
+        self._gone(entry, note)
         self._place(entry)
         self._redraw(entry)
 
@@ -1711,6 +1739,11 @@ class DNAVisionWindow(QMainWindow):
             lambda exc: self._tell(f"The name lookup failed: {exc}"),
         )
 
+    def _forget_lookup(self) -> None:
+        if self.looking is not None and self.current is not None:
+            self.looking = None
+            self._tell(f"The name for #{self.current.obs_id} wasn’t used, because you moved on.")
+
     def _skip(self) -> None:
         entry = self.current
         if self._just_moved_on() or entry is None or not self.skip_button.isEnabled():
@@ -1805,6 +1838,8 @@ class DNAVisionWindow(QMainWindow):
             self._place(entry)
             if self.opening == entry.obs_id:
                 # Show what is left of it, so it can still be skipped.
+                if self.current is not entry:
+                    self._forget_lookup()
                 self.current = entry
                 self.score.setText("–")
                 self.title.setText(html.escape(f"#{entry.obs_id}: {exc}"))
@@ -1905,9 +1940,8 @@ class DNAVisionWindow(QMainWindow):
                 self._item_clicked(item)
             return
         changed = self.current is not entry
-        if changed and self.looking is not None:
-            self.looking = None
-            self._tell(f"The name for #{self.current.obs_id} wasn’t used, because you moved on.")
+        if changed:
+            self._forget_lookup()
         self.current = entry
         self.opening = 0
         item = self.items.get(entry.obs_id)

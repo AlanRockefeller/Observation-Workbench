@@ -245,6 +245,42 @@ class INatWindowTests(WindowCase):
         self.until(lambda: not window._jobs)
         self.assertEqual(self.inat.writes, [])
 
+    def test_a_late_name_lookup_is_dropped_when_the_next_one_cannot_be_read(self):
+        window, gate = self.slow_lookup()
+        other = next(e for e in window.entries.values() if e is not window.current)
+        other.prepared = None
+        with mock.patch.object(window.engine, "reopen", side_effect=RuntimeError("gone")):
+            window._item_clicked(window.items[other.obs_id])
+            self.until(lambda: window.current is other)
+        gate.set()
+        self.until(lambda: not window._jobs)
+        self.assertEqual(self.inat.writes, [])
+
+    def reopened_during_a_deletion(self, target):
+        """The window closes while iNaturalist is deleting the old ID."""
+        window = self.start({1: GOOD}, observation(1, its(1)))
+        self.until(lambda: self.settled(window))
+        gate, delete = threading.Event(), self.inat.delete_identification_v2
+        self.addCleanup(gate.set)
+        self.inat.delete_identification_v2 = lambda *a: gate.wait(10) and delete(*a)
+        window._replace(window.entries[1], target)
+        window.close()
+        again = self.build("inat", INatSite(self.inat, LOGIN, lambda: "jwt"), self.seen)
+        self.assertIn("isn’t confirmed", again.entries[1].note)
+        gate.set()
+        self.until(lambda: not again.entries[1].undo_id)
+        self.assertEqual(self.inat.mine(1), [])
+        return again.entries[1], self.store.get("inat", LOGIN, 1)
+
+    def test_a_deletion_that_ends_in_the_next_session_is_recorded(self):
+        entry, row = self.reopened_during_a_deletion(None)
+        self.assertEqual((entry.status, row.status, row.posted_at), (status.REMOVED, status.REMOVED, None))
+
+    def test_a_correction_that_was_cut_short_goes_back_for_review(self):
+        entry, row = self.reopened_during_a_deletion(WRONG)
+        self.assertEqual((entry.status, row.status), (status.NEEDS_REVIEW, status.NEEDS_REVIEW))
+        self.assertIn("before a new one was posted", entry.note)
+
     def test_giving_up_on_an_unconfirmed_id_frees_the_run(self):
         window = self.start({i: GOOD for i in (1, 2)}, *(observation(i, its(i)) for i in (1, 2)))
         self.until(lambda: window.posting)
@@ -612,6 +648,35 @@ class LinkedWindowTests(WindowCase):
         self.until(lambda: self.settled(window) and not window.automatic)
         self.assertEqual(self.mo_names(), ["Amanita muscaria"])
         self.assertEqual(len(self.inat.writes), 1)
+
+    def test_an_unconfirmed_copy_stays_visible_and_can_be_settled(self):
+        window = self.start("inat", wait=False)
+        create = self.mo.create_naming
+
+        def then_down(*args, **kwargs):
+            self.mo.down = self.mo.drop_answer = True
+            return create(*args, **kwargs)
+
+        self.mo.create_naming = then_down
+        self.until(lambda: window.problems and self.settled(window))
+        self.mo.down = self.mo.drop_answer = False
+        self.mo.create_naming = create
+        window._leave()
+        window.close()
+        again = self.build("inat", INatSite(self.inat, LOGIN, lambda: "jwt"), self.seen,
+                           other=MOSite(self.mo, LOGIN, 7, store=self.store, genbank=FakeGenBank()))
+        again.namer = MONamer(self.mo, 7, "key")
+        entry = again.entries[500]
+        self.assertIn("not confirmed", again.items[500].text())
+        self.assertEqual(again._color(entry), ui.AMBER)
+        self.until(lambda: self.settled(again))
+        again._item_clicked(again.items[500])
+        self.until(lambda: again.current is entry)
+        self.assertTrue(again._can_link(entry))
+        again._identify_linked()
+        self.until(lambda: self.settled(again))
+        self.assertEqual((len(self.mo.writes), entry.mirror.is_posted), (1, True))
+        self.assertTrue(entry.mirror.write_ref["created"])
 
     def test_a_different_fungus_there_is_left_alone(self):
         window = self.start("inat", vision(("Russula emetica", 0.9)))
