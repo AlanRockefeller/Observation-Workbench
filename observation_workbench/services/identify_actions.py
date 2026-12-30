@@ -200,6 +200,10 @@ class IdentifyDispatchRejection:
 class VerificationResult:
     status: VerificationStatus
     diagnostic: str = ""
+    # The identification that confirmed it.  When the write's own response was
+    # lost, this is the only way to learn what to withdraw or delete later.
+    object_id: str = ""
+    object_uuid: str = ""
 
     @property
     def confirmed(self) -> bool:
@@ -1560,6 +1564,8 @@ class IdentifyActionManager(QObject):
                 action_id,
                 ActionPhase.VERIFICATION_READ,
                 _verification_outcome(verification),
+                server_object_id=verification.object_id,
+                server_object_uuid=verification.object_uuid,
                 verification=verification,
                 diagnostic=verification.diagnostic,
                 identity=identity,
@@ -1692,8 +1698,8 @@ class IdentifyActionManager(QObject):
             write_started=True,
             write_response_received=True,
             response_metadata=response_metadata,
-            server_object_id=server_id,
-            server_object_uuid=server_uuid,
+            server_object_id=server_id or verification.object_id,
+            server_object_uuid=server_uuid or verification.object_uuid,
             verification=verification,
             diagnostic=verification.diagnostic,
             identity=identity,
@@ -2235,6 +2241,10 @@ def _match_identification_record(
         return VerificationResult(
             VerificationStatus.MISMATCHED, "identification_body_mismatch"
         )
+    found = {
+        "object_id": str(record.get("id") or ""),
+        "object_uuid": _normalise_uuid(record.get("uuid")),
+    }
     if record.get("current") is not True:
         # ``current`` is a supersession flag, not evidence that this action's
         # write failed: iNaturalist clears it as soon as the same account posts
@@ -2242,9 +2252,9 @@ def _match_identification_record(
         # write reached the server, and reporting it as missing would invite a
         # duplicate resubmission -- exactly what this journal exists to prevent.
         return VerificationResult(
-            VerificationStatus.CONFIRMED, "identification_superseded"
+            VerificationStatus.CONFIRMED, "identification_superseded", **found
         )
-    return VerificationResult(VerificationStatus.CONFIRMED)
+    return VerificationResult(VerificationStatus.CONFIRMED, **found)
 
 
 def _verify_withdrawal(

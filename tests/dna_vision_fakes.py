@@ -125,6 +125,7 @@ class FakeINat:
         self.writes: list[tuple] = []
         self.fail_delete = False
         self.refuse_posts = False
+        self.lose_answers = False  # posts go through, but nobody hears about it
         self.gate = None  # a threading.Event that posts wait for
         self.reads = 0
 
@@ -173,6 +174,8 @@ class FakeINat:
                 other["current"] = False
         made = ident(LOGIN, next(t for t in TAXA if t["id"] == taxon_id), now(), body=body)
         obs["identifications"].append(made)
+        if self.lose_answers:
+            raise INatAPIError("lost", request_phase="unsafe_write", outcome_unknown=True)
         return self._v2({"id": made["id"], "uuid": made["uuid"]})
 
     def delete_identification_v2(self, token, identification_uuid):

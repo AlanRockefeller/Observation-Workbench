@@ -178,6 +178,16 @@ class INatWindowTests(WindowCase):
         row = self.store.get("inat", LOGIN, 1)
         self.assertEqual((row.status, row.name), (status.CORRECTED, "Amanita pantherina"))
 
+    def test_an_id_whose_answer_was_lost_can_still_be_deleted(self):
+        window = self.start({1: GOOD}, observation(1, its(1)))
+        self.inat.lose_answers = True
+        self.until(lambda: self.settled(window))
+        self.inat.lose_answers = False
+        self.assertTrue(window.entries[1].posted_at)
+        window._apply(window.entries[1], WRONG)
+        self.until(lambda: self.settled(window))
+        self.assertEqual(self.inat.mine(1), [("Amanita pantherina", True)])  # no trace of the first
+
     def test_an_id_over_a_day_old_is_superseded(self):
         window = self.start({1: GOOD}, observation(1, its(1)))
         self.until(lambda: self.settled(window))
