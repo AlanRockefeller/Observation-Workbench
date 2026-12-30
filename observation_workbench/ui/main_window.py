@@ -5697,7 +5697,8 @@ class MainWindow(QMainWindow):
             return
         window = DNAVisionWindow(
             config,
-            login=self._auth_state.login,
+            # A Mushroom Observer run works without one, minus the linked observations.
+            login=self._auth_state.login if self._auth_state.is_authenticated else "",
             settings=self._settings,
             client=self._client,
             cache=self._disk_cache,

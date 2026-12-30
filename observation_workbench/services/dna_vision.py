@@ -51,6 +51,12 @@ class Photo:
     photo_id: int
     urls: tuple[tuple[str, str], ...]  # (size label, url), best first
     attribution: str = ""
+    source: str = SOURCE_INAT
+
+    @property
+    def key(self) -> int:
+        """Unique across both sites, whose photo numbers overlap."""
+        return self.photo_id if self.source == SOURCE_INAT else -self.photo_id
 
 
 @dataclass(frozen=True)
@@ -92,6 +98,8 @@ class Subject:
     sequences: tuple[str, ...] = ()
     # When the sequence was added (MO only; iNaturalist doesn't say).
     sequenced_at: str = ""
+    # The same find on the other site, from its link field (not from notes).
+    linked: tuple[int, ...] = ()
     # This find's own specimens in MycoMap ("inat:123", "mo:45").
     specimens: tuple[str, ...] = ()
     # Names people or MycoMap wrote in the observation's name fields.
@@ -131,6 +139,7 @@ class Assessment:
     vision_name: str = ""
     agrees: bool = False
     flagged: frozenset[int] = frozenset()  # indexes into Subject.remarks
+    linked_flagged: frozenset[int] = frozenset()  # the same for the linked record
 
     def automatic(self, cutoff: int) -> bool:
         return self.agrees and not self.review_reasons and self.score >= int(cutoff)
@@ -305,25 +314,30 @@ class _Discussion:
     examples: list[str] = field(default_factory=list)
 
 
+def _sequenced(subject: Subject) -> datetime | None:
+    validated = [
+        when
+        for remark in subject.remarks
+        if is_autovalidation(remark) and (when := _when(remark.when)) is not None
+    ]
+    return max(validated, default=_when(subject.sequenced_at))
+
+
 def read_discussion(
     subject: Subject,
     name: str,
     target: Target | None,
     is_known_name: Callable[[str], bool],
+    since: datetime | None = None,
 ) -> _Discussion:
     """Find doubts about the sequence, and other names proposed since it was read.
 
     "Since" is MycoMap's autovalidation comment, or on Mushroom Observer the day the
     sequence was added. Earlier names don't count: people were guessing without DNA.
+    ``since`` stands in for a linked record that has no such date of its own.
     """
     result = _Discussion()
-    validated = [
-        when
-        for remark in subject.remarks
-        if is_autovalidation(remark)
-        and (when := _when(remark.when)) is not None
-    ]
-    since = max(validated, default=_when(subject.sequenced_at))
+    since = _sequenced(subject) or since
     for index, remark in enumerate(subject.remarks):
         if remark.login.casefold() == AUTOVALIDATOR_LOGIN:
             continue
@@ -348,6 +362,55 @@ def read_discussion(
 # ---------------------------------------------------------------------------
 
 
+def vision_top(vision: Mapping[str, Any]) -> str:
+    species = vision_names(vision, "species")
+    return species[0][0] if species else ""
+
+
+def same_fungus(name: str, vision: Mapping[str, Any], linked_vision: Mapping[str, Any]) -> bool:
+    """Does Vision see, in the linked record's photos, what this observation is?
+
+    Either the barcode's name or what Vision sees here will do: when the barcode is the
+    odd one out, the two records can still be the same find.
+    """
+    there = vision_top(linked_vision)
+    if not there or gate_block_message(linked_vision):
+        return False
+    return _binomial_key(there) in {
+        _binomial_key(n) for n in (name, vision_top(vision)) if n
+    }
+
+
+def _read_photos(
+    name: str, vision: Mapping[str, Any]
+) -> tuple[bool, list[tuple[str, float]], str]:
+    """Whether Vision's first choice is ``name``, the score lines, and any objection."""
+    species = vision_names(vision, "species")
+    top, confidence = species[0] if species else ("", 0.0)
+    if blocked := gate_block_message(vision):
+        return False, [(f"Vision: {blocked}", 10)], "Vision couldn't confirm that the photos show a fungus"
+    position = next(
+        (i for i, (n, _c) in enumerate(species) if _binomial_key(n) == _binomial_key(name)),
+        None,
+    )
+    if position == 0:
+        return True, [
+            ("Vision's first choice is the barcode's name", 100),
+            # Agreement by a hesitant witness is weak evidence.
+            (f"Vision is {confidence:.0%} sure of it", -40 * (1 - confidence)),
+        ], ""
+    objection = f"Vision's first choice is {top}, not {name}" if top else "Vision has no name for these photos"
+    if position is not None:
+        chance = species[position][1]
+        return False, [
+            (f"Vision lists the barcode's name #{position + 1} ({chance:.0%})", 45 + 25 * chance)
+        ], objection
+    genus = next((c for n, c in vision_names(vision, "genus") if n.casefold() == genus_of(name)), None)
+    if genus is not None:
+        return False, [(f"Vision agrees only on the genus ({genus:.0%})", 30 + 20 * genus)], objection
+    return False, [("Vision sees something else in the photos", 5)], objection
+
+
 def assess(
     subject: Subject,
     dna: Mapping[str, Any],
@@ -355,6 +418,9 @@ def assess(
     target: Target | None,
     *,
     target_problem: str = "",
+    linked: Subject | None = None,
+    linked_target: Target | None = None,
+    linked_vision: Mapping[str, Any] | None = None,
     is_known_name: Callable[[str], bool] = lambda _name: False,
 ) -> Assessment:
     """Score 0-100: how sure we are that the barcode's name fits this observation.
@@ -371,38 +437,19 @@ def assess(
 
     best = dna_best(dna)
     name = clean_name(str(best.get("name") or ""))
-    species = vision_names(vision, "species")
-    genera = vision_names(vision, "genus")
-    top = species[0] if species else ("", 0.0)
-    agrees = False
 
     # 1. Do the photos support the barcode's name?
-    blocked = gate_block_message(vision) if isinstance(vision, Mapping) else ""
-    position = next(
-        (i for i, (n, _c) in enumerate(species) if _binomial_key(n) == _binomial_key(name)),
-        None,
-    ) if name else None
-    if not name:
-        add("The barcode has no name in MycoMap", 0)
-    elif blocked:
-        add(f"Vision: {blocked}", 10)
-        reasons.append("Vision couldn't confirm that the photos show a fungus")
-    elif position == 0:
-        agrees = True
-        add(f"Vision's first choice is the barcode's name ({top[1]:.0%})", 85 + 15 * top[1])
-    elif position is not None:
-        confidence = species[position][1]
-        add(f"Vision lists the barcode's name #{position + 1} ({confidence:.0%})", 55 + 25 * confidence)
-        reasons.append(f"Vision's first choice is {top[0]}, not {name}")
+    agrees = False
+    photos = 0
+    if name:
+        agrees, photo_lines, reason = _read_photos(name, vision)
+        for label, points in photo_lines:
+            add(label, points)
+        photos = sum(line.points for line in lines)
+        if reason:
+            reasons.append(reason)
     else:
-        genus = next((c for n, c in genera if n.casefold() == genus_of(name)), None)
-        if genus is not None:
-            add(f"Vision agrees only on the genus ({genus:.0%})", 30 + 20 * genus)
-        else:
-            add("Vision sees something else in the photos", 5)
-        reasons.append(
-            f"Vision's first choice is {top[0]}, not {name}" if top[0] else "Vision has no name for these photos"
-        )
+        add("The barcode has no name in MycoMap", 0)
 
     # 2. How good is the barcode's own match?
     identity = float(best.get("identity") or 0.0)
@@ -457,6 +504,50 @@ def assess(
     different = [n for n in subject.field_names if name and _binomial_key(n) != _binomial_key(name)]
     if different:
         add(f"A name field on the observation says {different[0]}", -25)
+    linked_flagged: frozenset[int] = frozenset()
+    if linked is not None:
+        # One doubt counts once, on whichever site it was raised.
+        there = f"on the linked {SOURCE_LABELS[linked.source]} record"
+        if name:
+            # One decision covers both records, so the less certain photos count.
+            _agrees, photo_lines, objection = _read_photos(name, linked_vision or {})
+            theirs = sum(round(points) for _label, points in photo_lines)
+            if theirs < photos:
+                add(f"Vision is less sure of the photos {there} ({theirs} instead of {photos})", theirs - photos)
+            if objection:
+                reasons.append(
+                    f"It has no photos {there} to check"
+                    if not linked.photos
+                    else f"{objection} ({there})"
+                )
+        other = read_discussion(
+            linked, name, linked_target, is_known_name, _sequenced(subject)
+        )
+        linked_flagged = frozenset(other.trouble) | frozenset(other.other_names)
+        if other.trouble:
+            if not discussion.trouble:
+                add(f"A comment {there} questions the sequence", -45)
+            reasons.append(f"A comment {there} questions the sequence")
+        if other.other_names and not discussion.other_names:
+            add(f"Another name was proposed {there} ({other.examples[0]})", -35)
+        if linked.contested and not subject.contested:
+            add(f"“ID Update Needed” is Yes {there}", -40)
+            reasons.append(f"“ID Update Needed” is Yes {there}")
+        named = [n for n in linked.field_names if name and _binomial_key(n) != _binomial_key(name)]
+        if named and not different:
+            add(f"A name field {there} says {named[0]}", -25)
+        if not _same_day(subject.observed_on, linked.observed_on):
+            reasons.append(
+                f"The linked {SOURCE_LABELS[linked.source]} record has another date "
+                f"({linked.observed_on}), so it may be a different find"
+            )
+        differing = [r.name for r in linked.my_identifications if not same_name(r.name, name)]
+        if name and differing:
+            reasons.append(f"You identified it as {differing[0]} {there}")
+        if linked_target is not None and linked_target.disagreement:
+            reasons.append(
+                f"This would disagree with the more specific {linked.current_name} {there}"
+            )
 
     # 4. Things only a person should settle.
     mine = subject.my_identifications
@@ -473,10 +564,20 @@ def assess(
         lines=tuple(lines),
         review_reasons=tuple(dict.fromkeys(reasons)),
         dna_name=name,
-        vision_name=top[0],
+        vision_name=vision_top(vision),
         agrees=agrees,
         flagged=frozenset(discussion.trouble) | frozenset(discussion.other_names),
+        linked_flagged=linked_flagged,
     )
+
+
+def _same_day(a: str, b: str) -> bool:
+    """Dates may be a day apart: the sites handle time zones differently."""
+    try:
+        first, second = datetime.fromisoformat(a[:10]), datetime.fromisoformat(b[:10])
+    except ValueError:
+        return True  # nothing to compare
+    return abs((first - second).days) <= 1
 
 
 def suggested_names(dna: Mapping[str, Any], vision: Mapping[str, Any], limit: int = 6) -> list[str]:

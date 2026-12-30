@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from observation_workbench.api.client import INatAPIError, INatClient
+from observation_workbench.api.genbank import GenBankClient, GenBankError, base_accession
 from observation_workbench.api.mycomap_vision import (
     MycomapVisionClient,
     MycomapVisionError,
@@ -26,6 +27,7 @@ from observation_workbench.api.mycomap_vision import (
 from observation_workbench.api.parsers import parse_observation, parse_taxon
 from observation_workbench.dna_linking.types import DNA_FIELD_NAME
 from observation_workbench.models import StudyObservation, StudyTaxon
+from observation_workbench.reconciliation.inat_reader import MO_FIELD_NAME
 from observation_workbench.reconciliation.mo_client import (
     MOAPIError,
     MOClient,
@@ -37,11 +39,20 @@ from observation_workbench.reconciliation.mo_parsing import (
     MO_LARGEST_FETCHABLE_SIZE,
     mo_image_url,
 )
+from observation_workbench.reconciliation.normalization import (
+    MO_ENA_ARCHIVE,
+    MO_GENBANK_ARCHIVE,
+    is_genbank_accession,
+    normalize_archive,
+    parse_inat_observation_url,
+    parse_mo_observation_url,
+)
 from observation_workbench.services import dna_vision_store as store_module
 from observation_workbench.services import mycomap_barcodes as barcodes
 from observation_workbench.services.autovalidated_ids import normalize_taxon_name
 from observation_workbench.services.dna_vision import (
     SOURCE_INAT,
+    SOURCE_LABELS,
     SOURCE_MO,
     Assessment,
     Photo,
@@ -53,6 +64,7 @@ from observation_workbench.services.dna_vision import (
     dna_best,
     genus_of,
     name_key,
+    same_fungus,
     vision_names,
 )
 from observation_workbench.services.dna_vision_store import DNAVisionStore, ReviewedRow
@@ -89,19 +101,42 @@ class EngineBlocked(RuntimeError):
 
 
 @dataclass(frozen=True)
+class Linked:
+    """The same find on the other site, as it was when the observation was judged."""
+
+    subject: Subject
+    target: Target | None = None
+    problem: str = ""  # why it can't get the name there
+    vision: dict[str, Any] = field(default_factory=dict)
+    # Vision sees the same fungus in both records' photos.
+    same: bool = False
+
+
+@dataclass(frozen=True)
 class Prepared:
     subject: Subject
     dna: dict[str, Any]
     vision: dict[str, Any]
     assessment: Assessment
     target: Target | None = None
+    linked: Linked | None = None
 
     @property
     def obs_id(self) -> int:
         return self.subject.obs_id
 
+    @property
+    def linked_id(self) -> int:
+        """0 also when there are several links: nobody can tell which is right."""
+        return self.subject.linked[0] if len(self.subject.linked) == 1 else 0
+
     def evidence(self) -> dict[str, Any]:
-        return {"dna": self.dna, "assessment": self.assessment.as_json()}
+        return {
+            "dna": self.dna,
+            "assessment": self.assessment.as_json(),
+            "linked": self.linked_id,
+            "linked_same": bool(self.linked and self.linked.same),
+        }
 
 
 class Site(Protocol):
@@ -111,6 +146,8 @@ class Site(Protocol):
     def candidate_ids(self, cancelled: Cancelled) -> Iterator[list[int]]: ...
 
     def load(self, ids: Sequence[int], cancelled: Cancelled) -> dict[int, Subject]: ...
+
+    def load_linked(self, obs_id: int, cancelled: Cancelled) -> Subject | None: ...
 
     def resolve(
         self, name: str, subject: Subject, cancelled: Cancelled
@@ -192,6 +229,9 @@ class INatSite:
                     observation, self.account, record
                 )
         return subjects
+
+    def load_linked(self, obs_id: int, cancelled: Cancelled) -> Subject | None:
+        return self.load([obs_id], cancelled).get(obs_id)
 
     def resolve(
         self, name: str, subject: Subject, cancelled: Cancelled
@@ -299,10 +339,24 @@ def subject_from_inat(
         ),
         remarks=tuple(remarks),
         sequences=(obs.dna_barcode_its,) if obs.dna_barcode_its.strip() else (),
+        linked=_linked_mo_ids(raw or {}),
         specimens=(f"inat:{obs.obs_id}", *sorted(links)),
         field_names=(field_name,) if field_name else (),
         contested=obs.id_update_needed.strip().casefold() == "yes",
     )
+
+
+def _linked_mo_ids(raw: Mapping[str, Any]) -> tuple[int, ...]:
+    """Only the field made for it: a URL in the notes can point to any find."""
+    wanted = MO_FIELD_NAME.casefold()
+    ids: dict[int, None] = {}
+    for row in _dicts(raw.get("ofvs")):
+        name = str(row.get("name") or _dict(row.get("observation_field")).get("name") or "")
+        if name.strip().casefold() == wanted and (
+            obs_id := parse_mo_observation_url(row.get("value"))
+        ):
+            ids[obs_id] = None
+    return tuple(ids)
 
 
 def _field_texts(raw: Mapping[str, Any]) -> list[str]:
@@ -324,9 +378,20 @@ class MOSite:
     source = SOURCE_MO
 
     def __init__(
-        self, client: MOClient, account: str, user_id: int, *, observer: str = ""
+        self,
+        client: MOClient,
+        account: str,
+        user_id: int,
+        *,
+        store: DNAVisionStore,
+        observer: str = "",
+        genbank: Any = None,
+        warn: Callable[[str], None] = lambda _text: None,
     ) -> None:
         self.client = client
+        self.store = store
+        self.genbank = genbank or GenBankClient()
+        self.warn = warn
         self.account = account
         self.user_id = int(user_id)
         self._observer = observer.strip()
@@ -336,8 +401,8 @@ class MOSite:
     def candidate_ids(self, cancelled: Cancelled) -> Iterator[list[int]]:
         """Observations with an ITS sequence, the latest sequences first.
 
-        A sequence's locus is free text on MO, so the bases decide. Sequences that
-        only cite an accession have no bases to compare and are left alone.
+        A sequence's locus is free text on MO, so the bases decide. A sequence that
+        only cites a GenBank or ENA accession is read from NCBI.
         """
         first = self.client.sequences_page(1, cancelled, observer=self._observer)
         try:
@@ -351,8 +416,15 @@ class MOSite:
                 if page == 1
                 else self.client.sequences_page(page, cancelled, observer=self._observer)
             )
+            rows = results_from_payload(payload)
+            try:
+                rows = self._with_bases(rows, cancelled)
+            except GenBankError as exc:
+                _check(cancelled)
+                # The others can go on; these are found again on a later run.
+                self.warn(f"{exc}. Sequences with only an accession wait for another run.")
             ids: dict[int, None] = {}
-            for row in reversed(results_from_payload(payload)):
+            for row in reversed(rows):
                 obs_id = _int(row.get("observation_id"))
                 if obs_id and _is_its_row(row):
                     ids[obs_id] = None
@@ -360,7 +432,35 @@ class MOSite:
             if ids:
                 yield list(ids)
 
+    def _with_bases(
+        self, rows: list[dict[str, Any]], cancelled: Cancelled
+    ) -> list[dict[str, Any]]:
+        """Fill in the bases of rows that only have an accession."""
+        accessions = {_accession(row) for row in rows} - {""}
+        if not accessions:
+            return rows
+        known = self.store.genbank_sequences(accessions)
+        missing = sorted(accessions - set(known))
+        if missing:
+            found = self.genbank.sequences(missing, cancelled)
+            fresh = {a: found.get(a, "") for a in missing}
+            self.store.save_genbank_sequences(fresh)
+            known |= fresh
+        return [
+            {**row, "bases": known.get(_accession(row), "")} if _accession(row) else row
+            for row in rows
+        ]
+
+    def load_linked(self, obs_id: int, cancelled: Cancelled) -> Subject | None:
+        """For the names and comments only; its sequences aren't compared."""
+        return self._load([obs_id], cancelled, sequences=False).get(obs_id)
+
     def load(self, ids: Sequence[int], cancelled: Cancelled) -> dict[int, Subject]:
+        return self._load(ids, cancelled, sequences=True)
+
+    def _load(
+        self, ids: Sequence[int], cancelled: Cancelled, *, sequences: bool
+    ) -> dict[int, Subject]:
         payload = self.client.observations(ids, cancelled)
         subjects = {}
         for raw in results_from_payload(payload):
@@ -372,6 +472,9 @@ class MOSite:
                 # Only this endpoint says when each name was proposed.
                 dated = self.client.namings_for(obs_id, cancelled)
                 dates = {_int(n.get("id")): str(n.get("created_at") or "") for n in dated}
+            if sequences:
+                rows = self._with_bases(_dicts(raw.get("sequences")), cancelled)
+                raw = {**raw, "sequences": rows}
             subjects[obs_id] = subject_from_mo(
                 raw, self.user_id, dates, self._sequenced_at.get(obs_id, "")
             )
@@ -422,6 +525,17 @@ class MOSite:
 
     def fetch_photo(self, url: str, cancelled: Cancelled) -> bytes:
         return self.client.download_image(url, cancelled)
+
+
+def _accession(row: Mapping[str, Any]) -> str:
+    """The GenBank or ENA accession of a row that has no bases of its own."""
+    accession = row.get("accession")
+    if str(row.get("bases") or "").strip() or not is_genbank_accession(accession):
+        return ""
+    archive = normalize_archive(row.get("archive"), accession)
+    if archive not in {MO_GENBANK_ARCHIVE, MO_ENA_ARCHIVE}:
+        return ""
+    return base_accession(str(accession))
 
 
 def _is_its_row(row: Mapping[str, Any]) -> bool:
@@ -496,6 +610,7 @@ def subject_from_mo(
                 ("mo-640", mo_image_url(str(image["original_url"]), "640")),
             ),
             str(image.get("copyright_holder") or ""),
+            SOURCE_MO,
         )
         for image in images
         if _int(image.get("id")) and image.get("original_url")
@@ -520,6 +635,13 @@ def subject_from_mo(
             str(row["bases"]) for row in _dicts(raw.get("sequences")) if _is_its_row(row)
         ),
         sequenced_at=sequenced_at,
+        linked=tuple(
+            dict.fromkeys(
+                obs_id
+                for link in _dicts(raw.get("external_links"))
+                if (obs_id := parse_inat_observation_url(link.get("url")))
+            )
+        ),
         specimens=(f"mo:{obs_id}", *sorted({f"inat:{n}" for n in _INAT_URL.findall(text)})),
     )
 
@@ -574,6 +696,9 @@ class DNAVisionEngine:
     site: Site
     store: DNAVisionStore
     vision_token: Callable[[], str]
+    # The other site, to judge and later identify linked records there. None without
+    # an account on it.
+    other: Site | None = None
     vision: Any = field(default_factory=MycomapVisionClient)
     # Seconds to wait before the next Vision request, and a note that one started.
     vision_delay: Callable[[], float] = lambda: 0.0
@@ -703,18 +828,46 @@ class DNAVisionEngine:
         target, problem = (
             self.site.resolve(name, subject, cancelled) if name else (None, "")
         )
+        linked = self._linked(subject, name, vision, cancelled)
         assessment = assess(
             subject,
             dna,
             vision,
             target,
             target_problem=problem,
+            linked=linked.subject if linked else None,
+            linked_target=linked.target if linked else None,
+            linked_vision=linked.vision if linked else None,
             is_known_name=self.is_known_name or _guess_known_names(subject, dna, vision),
         )
-        return Prepared(subject, dna, vision, assessment, target)
+        return Prepared(subject, dna, vision, assessment, target, linked)
+
+    def _linked(
+        self, subject: Subject, name: str, vision: dict[str, Any], cancelled: Cancelled
+    ) -> Linked | None:
+        if self.other is None or len(subject.linked) != 1:
+            return None
+        there = SOURCE_LABELS[self.other.source]
+        self.events.progress(f"Reading the linked {there} record…")
+        linked = self.other.load_linked(subject.linked[0], cancelled)
+        if linked is None:
+            return None  # deleted, most likely
+        target, problem = (
+            self.other.resolve(name, linked, cancelled) if name else (None, "")
+        )
+        seen: dict[str, Any] = {}
+        if linked.photos:
+            # A link can be wrong, so its own photos have to show the same fungus.
+            self.events.progress(f"Asking MycoMap Vision about the linked {there} record…")
+            try:
+                seen = self.ask_vision(linked.obs_id, cancelled, source=linked.source)
+            except MycomapVisionError as exc:
+                if exc.status_code != 422:  # no usable photos
+                    raise
+        return Linked(linked, target, problem, seen, same_fungus(name, vision, seen))
 
     def reopen(self, row: ReviewedRow, cancelled: Cancelled) -> Prepared:
-        """Load a remembered observation as it is now. Never asks Vision again."""
+        """Load a remembered observation as it is now, with the Vision answers kept."""
         try:
             subject = self.site.load([row.observation_id], cancelled).get(row.observation_id)
         except ReconciliationCancelled as exc:
@@ -730,7 +883,7 @@ class DNAVisionEngine:
                 return self._judge(subject, dna, vision, cancelled)
             except ReconciliationCancelled as exc:
                 raise EngineStopped("Stopped") from exc
-            except (INatAPIError, MOAPIError) as exc:
+            except (INatAPIError, MOAPIError, MycomapVisionError, GenBankError) as exc:
                 raise EngineBlocked(_explain(exc)) from exc
         # Show a finished one with the score it was posted with, not today's.
         assessment = Assessment.from_json(row.evidence.get("assessment") or {})
@@ -773,9 +926,11 @@ class DNAVisionEngine:
         first["conflicts"] = [r["name"] for r in results[1:] if r["status"] == "named"]
         return first
 
-    def ask_vision(self, obs_id: int, cancelled: Cancelled) -> dict[str, Any]:
+    def ask_vision(
+        self, obs_id: int, cancelled: Cancelled, *, source: str = ""
+    ) -> dict[str, Any]:
         """Vision's answer: ours from before, one it kept, or a new one."""
-        source = self.site.source
+        source = source or self.site.source
         stored = self.store.vision_answer(source, obs_id)
         if stored is not None:
             return stored
@@ -854,7 +1009,7 @@ def _needs_sign_in(exc: BaseException) -> bool:
 def _explain(exc: BaseException) -> str:
     if _needs_sign_in(exc):
         return "iNaturalist needs you to sign in again."
-    if isinstance(exc, (INatAPIError, MOAPIError, MycomapVisionError)):
+    if isinstance(exc, (INatAPIError, MOAPIError, MycomapVisionError, GenBankError)):
         return str(exc)
     return f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
 

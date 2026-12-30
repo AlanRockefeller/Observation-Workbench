@@ -49,10 +49,13 @@ from observation_workbench.services import vision_bulk_id
 from observation_workbench.services.dna_vision import (
     SOURCE_INAT,
     SOURCE_LABELS,
+    SOURCE_MO,
     Photo,
+    Remark,
     Target,
     dna_best,
     name_key,
+    same_name,
     suggested_names,
     vision_names,
 )
@@ -114,6 +117,7 @@ _STATUS_TEXT = {
     status.SKIPPED: "skipped",
     status.ALREADY: "already your ID",
     status.NEEDS_REVIEW: "needs review",
+    status.LINKED: "identified",
 }
 
 
@@ -150,11 +154,15 @@ class _WindowSignals(QObject):
     # IDs go as objects: Signal(int) is 32-bit and raises once they outgrow it.
     passed_over = Signal(object, str, str)
     usage = Signal(str)
+    warning = Signal(str)
     photo = Signal(object, str, object, str)  # photo ID, "thumb" or "full", QImage, size label
 
 
-@dataclass
+@dataclass(eq=False)
 class _Entry:
+    """One observation and this account's ID on it. A linked record on the other site
+    is an entry of its own, kept in step with its ``parent``."""
+
     obs_id: int
     status: str
     name: str = ""
@@ -175,10 +183,26 @@ class _Entry:
     checks: int = 0
     # An older ID that stays in place until its replacement is confirmed.
     previous: dict[str, Any] | None = None
+    source: str = SOURCE_INAT
+    account: str = ""
+    uuid: str = ""
+    linked_id: int = 0
+    linked_same: bool = False  # Vision sees the same fungus in the linked record
+    parent: _Entry | None = None
+    mirror: _Entry | None = None
+    ticket: int = 0  # the latest name lookup for a linked record
 
     @property
     def is_posted(self) -> bool:
-        return self.status in status.POSTED
+        return self.status in status.POSTED or self.status == status.LINKED
+
+    @property
+    def on_inat(self) -> bool:
+        return self.source == SOURCE_INAT
+
+    @property
+    def where(self) -> str:
+        return f"{SOURCE_LABELS[self.source]} #{self.obs_id}"
 
 
 # ---------------------------------------------------------------------------
@@ -212,13 +236,19 @@ class DNAVisionWindow(QMainWindow):
         self.read_token = read_token
         self.on_inat = config.source == SOURCE_INAT
         self.account = login if self.on_inat else config.mo_login
-        self.mo_client = None if self.on_inat else (mo_client or MOClient())
+        self.other_source = SOURCE_MO if self.on_inat else SOURCE_INAT
+        # Empty when there is no account to identify linked records with.
+        self.other_account = (config.mo_login if config.mo_api_key else "") if self.on_inat else login
+        self.mo_client = mo_client
+        if mo_client is None and (not self.on_inat or self.other_account):
+            self.mo_client = MOClient()
         self.namer: MONamer | None = None
         self.engine = engine
         self.taxonomy = shared_local_taxonomy(settings.cache_dir)
         self.taxonomy.ensure_started()
 
         self.entries: dict[int, _Entry] = {}
+        self.mirrors: dict[int, _Entry] = {}  # linked records, by their own number
         self.items: dict[int, QListWidgetItem] = {}
         self.current: _Entry | None = None
         self.held: Prepared | None = None  # ready, but the user is looking at something
@@ -233,7 +263,7 @@ class DNAVisionWindow(QMainWindow):
         self.failed = 0
         self.photo_index = 0
         self.shown_at = 0.0
-        self.unsent: set[int] = set()  # Mushroom Observer IDs still waiting their turn
+        self.unsent: set[_Entry] = set()  # Mushroom Observer IDs still waiting their turn
         self.closed = False
         self.cancelled = threading.Event()
         self._jobs: set[_JobSignals] = set()
@@ -254,12 +284,13 @@ class DNAVisionWindow(QMainWindow):
         self.signals.progress.connect(self._progress)
         self.signals.passed_over.connect(self._passed_over)
         self.signals.usage.connect(self._usage)
+        self.signals.warning.connect(self._tell)
         self.signals.photo.connect(self._photo_loaded)
 
         self._build(pending)
         self._load_lists()
+        manager.action_changed.connect(self._action_changed)
         if self.on_inat:
-            manager.action_changed.connect(self._action_changed)
             manager.authentication_context_changed.connect(self._account_changed)
         QTimer.singleShot(0, self._begin)
 
@@ -354,12 +385,15 @@ class DNAVisionWindow(QMainWindow):
         self.skip_button = self._button("Skip (S)", self._skip)
         self.delete_button = self._button("Delete my ID (Del)", self._delete)
         self.open_button = self._button("Open in browser (O)", self._open)
+        self.link_button = self._button("", self._identify_linked)
+        self.link_button.setToolTip("Post the same name on the linked record")
         for button in (
             self.approve_button,
             self.choose_button,
             self.skip_button,
             self.delete_button,
             self.open_button,
+            self.link_button,
         ):
             actions.addWidget(button)
         actions.addStretch(1)
@@ -382,6 +416,7 @@ class DNAVisionWindow(QMainWindow):
             (Qt.Key.Key_S, self._skip),
             (Qt.Key.Key_Delete, self._delete),
             (Qt.Key.Key_O, self._open),
+            (Qt.Key.Key_L, self._identify_linked),
             (Qt.Key.Key_Left, lambda: self._show_photo(self.photo_index - 1)),
             (Qt.Key.Key_Right, lambda: self._show_photo(self.photo_index + 1)),
         ):
@@ -455,18 +490,48 @@ class DNAVisionWindow(QMainWindow):
                     row=row,
                     write_ref=row.write_ref,
                     posted_at=row.posted_at,
+                    source=self.config.source,
+                    account=self.account,
+                    linked_id=int(row.evidence.get("linked") or 0),
+                    linked_same=bool(row.evidence.get("linked_same")),
                 )
-                if self.on_inat and row.status in status.POSTED:
-                    self._catch_up(entry)
-                elif row.status in status.POSTED and row.posted_at is None:
-                    entry.note = "not confirmed; check it on Mushroom Observer"
                 self.entries[entry.obs_id] = entry
+                self._catch_up(entry)
+                self._load_mirror(entry)
                 self._place(entry)
         self._refresh_titles()
+
+    def _load_mirror(self, entry: _Entry) -> None:
+        if not entry.linked_id or not self.other_account or entry.linked_id in self.mirrors:
+            return
+        row = self.store.get(self.other_source, self.other_account, entry.linked_id)
+        if row is None or row.status != status.LINKED or not row.name:
+            return
+        mirror = self._new_mirror(entry)
+        mirror.status, mirror.name, mirror.taxon_id = status.LINKED, row.name, row.taxon_id
+        mirror.write_ref, mirror.posted_at = row.write_ref, row.posted_at
+        self._catch_up(mirror)
+
+    def _new_mirror(self, entry: _Entry) -> _Entry:
+        entry.mirror = _Entry(
+            entry.linked_id,
+            status.NEEDS_REVIEW,
+            source=self.other_source,
+            account=self.other_account,
+            parent=entry,
+        )
+        self.mirrors[entry.linked_id] = entry.mirror
+        return entry.mirror
 
     def _catch_up(self, entry: _Entry) -> None:
         """The Identify journal carries on after this window closes. Learn how an ID or
         a correction that was under way ended."""
+        if not entry.is_posted:
+            return
+        if not entry.on_inat:
+            if entry.posted_at is None:
+                entry.note = "not confirmed; check it on Mushroom Observer"
+            return
         ref = entry.write_ref or {}
         entry.action_id = int(ref.get("action_id") or 0)
         undo = self._journal(entry.obs_id, int(ref.get("undo_id") or 0))
@@ -520,7 +585,7 @@ class DNAVisionWindow(QMainWindow):
         QMessageBox.warning(self, "DNA + Vision ID", str(exc))
 
     def _connect(self) -> None:
-        if self.engine is not None or self.on_inat:
+        if self.engine is not None or self.mo_client is None:
             self._ready(None)
             return
         self.activity.setText("Checking your Mushroom Observer key…")
@@ -533,29 +598,58 @@ class DNAVisionWindow(QMainWindow):
                 self.cancelled.is_set,
             ),
             self._ready,
-            self._cannot_start,
+            self._go_on_without_mo if self.on_inat else self._cannot_start,
+        )
+
+    def _go_on_without_mo(self, exc: Exception) -> None:
+        answer = QMessageBox.question(
+            self,
+            "DNA + Vision ID",
+            f"{exc}\n\nContinue on iNaturalist only? Linked Mushroom Observer records "
+            "won’t be checked or identified.",
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.other_account = ""
+            self._ready(None)
+        else:
+            self.close()
+
+    def _mo_site(self, mo_account: tuple[int, str]) -> MOSite:
+        user_id, login = mo_account
+        self.namer = MONamer(self.mo_client, user_id, self.config.mo_api_key)
+        self.settings.reconciliation_last_mo_login = login
+        self.settings.update_dna_vision_state(mo_user_id=user_id, mo_user_login=login)
+        if self.config.mo_remember_key:
+            self.settings.store_reconciliation_mo_api_key(user_id, self.config.mo_api_key)
+        else:
+            self.settings.clear_reconciliation_mo_api_key(user_id)
+        return MOSite(
+            self.mo_client,
+            self.config.mo_login,
+            user_id,
+            store=self.store,
+            observer="" if self.on_inat else self.config.mo_observer,
+            warn=self.signals.warning.emit,
         )
 
     def _ready(self, mo_account: tuple[int, str] | None) -> None:
         if self.engine is None:
+            mo = self._mo_site(mo_account) if mo_account else None
             if self.on_inat:
                 site = INatSite(self.client, self.account, self.read_token, self.config.params)
+                other = mo
             else:
-                user_id, login = mo_account
-                self.namer = MONamer(self.mo_client, user_id, self.config.mo_api_key)
-                self.settings.reconciliation_last_mo_login = login
-                self.settings.update_dna_vision_state(mo_user_id=user_id, mo_user_login=login)
-                if self.config.mo_remember_key:
-                    self.settings.store_reconciliation_mo_api_key(user_id, self.config.mo_api_key)
-                else:
-                    self.settings.clear_reconciliation_mo_api_key(user_id)
-                site = MOSite(
-                    self.mo_client, self.account, user_id, observer=self.config.mo_observer
+                site = mo
+                other = (
+                    INatSite(self.client, self.other_account, self.read_token)
+                    if self.other_account
+                    else None
                 )
             self.engine = DNAVisionEngine(
                 site,
                 self.store,
                 vision_token=lambda: self.settings.mycomap_vision_token,
+                other=other,
                 vision_delay=_pacing.delay,
                 vision_started=lambda: _pacing.starts.append(time.monotonic()),
             )
@@ -632,8 +726,10 @@ class DNAVisionWindow(QMainWindow):
             assessment.dna_name,
             target.taxon_id if target else 0,
             assessment.score,
-            prepared=prepared,
+            source=self.config.source,
+            account=self.account,
         )
+        self._attach(entry, prepared)
         self.entries[entry.obs_id] = entry
         # Saved before posting, so Vision isn't asked again whatever happens next.
         self._save(
@@ -658,6 +754,13 @@ class DNAVisionWindow(QMainWindow):
                 self._show(entry)
         self._refresh_titles()
         self._advance()
+
+    @staticmethod
+    def _attach(entry: _Entry, prepared: Prepared) -> None:
+        entry.prepared, entry.uuid = prepared, prepared.subject.uuid
+        entry.linked_id = prepared.linked_id
+        if prepared.linked is not None:
+            entry.linked_same = prepared.linked.same
 
     def _why(self, entry: _Entry) -> str:
         assessment = entry.prepared.assessment if entry.prepared else None
@@ -707,16 +810,15 @@ class DNAVisionWindow(QMainWindow):
 
     def _resume(self) -> None:
         self.paused = self.resume_after_change = False
-        if self.on_inat:
-            # Another workflow's trouble can have revoked permission to send these.
-            stalled = [
-                e.undo_id or e.action_id
-                for e in self.entries.values()
-                if e.busy and (e.undo_id or e.action_id)
-            ]
-            self.manager.request_dispatch_actions(
-                i for i in stalled if not self.manager.is_dispatch_authorized(i)
-            )
+        # Another workflow's trouble can have revoked permission to send these.
+        stalled = [
+            e.undo_id or e.action_id
+            for e in (*self.entries.values(), *self.mirrors.values())
+            if e.busy and (e.undo_id or e.action_id)
+        ]
+        self.manager.request_dispatch_actions(
+            i for i in stalled if not self.manager.is_dispatch_authorized(i)
+        )
         self.activity.setText("Working…")
         self._refresh_buttons()
         self._advance()
@@ -742,7 +844,17 @@ class DNAVisionWindow(QMainWindow):
     # -- posting --------------------------------------------------------------
 
     def _save(self, entry: _Entry, **values: Any) -> None:
-        self.store.save(self.config.source, self.account, entry.obs_id, **values)
+        """Also called from the worker that writes to Mushroom Observer."""
+        if entry.parent is not None and "status" in values:
+            if values["status"] == status.NEEDS_REVIEW:
+                # Nothing was posted there, so a run on that site may look at it.
+                self.store.forget_linked(entry.source, entry.account, entry.obs_id)
+                return
+            if values["status"] in (*status.POSTED, status.REMOVED):
+                if values["status"] == status.REMOVED:
+                    values["name"] = ""
+                values["status"] = status.LINKED
+        self.store.save(entry.source, entry.account, entry.obs_id, **values)
 
     def _post(
         self,
@@ -770,7 +882,7 @@ class DNAVisionWindow(QMainWindow):
         entry.name, entry.taxon_id = target.name, target.taxon_id
         entry.status, entry.busy, entry.note = outcome, "posting…", ""
         entry.posted_at, entry.then, entry.undo_id, entry.checks = None, None, 0, 0
-        if self.on_inat:
+        if entry.on_inat:
             self._post_inat(entry, target, plain)
         else:
             entry.write_ref = {}
@@ -799,9 +911,9 @@ class DNAVisionWindow(QMainWindow):
             )
         try:
             result = self.manager.queue_identification(
-                account_login=self.account,
+                account_login=entry.account,
                 observation_id=entry.obs_id,
-                observation_uuid=entry.prepared.subject.uuid if entry.prepared else "",
+                observation_uuid=entry.uuid,
                 taxon_id=target.taxon_id,
                 disagreement=None if plain else target.disagreement,
                 guard=guard,
@@ -840,10 +952,11 @@ class DNAVisionWindow(QMainWindow):
             return
         self._place(entry)
         self._redraw(entry)
+        self._sync_linked(entry)
 
     def _not_posted(self, entry: _Entry, why: str, *, outcome: str = status.NEEDS_REVIEW) -> None:
         """Nothing reached the site, so the observation goes back to the user."""
-        if entry.automatic and entry.status == status.IDENTIFIED:
+        if entry.parent is None and entry.automatic and entry.status == status.IDENTIFIED:
             self.auto_done = max(0, self.auto_done - 1)
         entry.automatic = False
         entry.busy, entry.note, entry.then = "", why, None
@@ -858,10 +971,13 @@ class DNAVisionWindow(QMainWindow):
         self._save(entry, **old)
         self._place(entry)
         self._redraw(entry)
-        self.statusBar().showMessage(f"#{entry.obs_id} wasn’t identified: {why}", 20000)
+        self.statusBar().showMessage(f"{entry.where} wasn’t identified: {why}", 20000)
+        self._sync_linked(entry)  # an ID this one was meant to replace must not live on there
 
     def _action_changed(self, action: dict[str, Any]) -> None:
-        entry = self.entries.get(int(action.get("observation_id") or 0))
+        # The Identify journal is about iNaturalist only.
+        entries = self.entries if self.on_inat else self.mirrors
+        entry = entries.get(int(action.get("observation_id") or 0))
         if entry is None or self.closed:
             return
         action_id = int(action["local_action_id"])
@@ -917,20 +1033,18 @@ class DNAVisionWindow(QMainWindow):
     # -- Mushroom Observer writes ------------------------------------------------
 
     def _mo_write(self, entry: _Entry, write: Callable[[], dict[str, Any]]) -> None:
-        store, source, account, obs_id = self.store, self.config.source, self.account, entry.obs_id
-
         unsent = self.unsent
-        unsent.add(obs_id)
+        unsent.add(entry)
 
         def work() -> tuple[dict[str, Any], float]:
-            unsent.discard(obs_id)
+            unsent.discard(entry)
             try:
                 ref, when = write(), time.time()
             except ReconciliationCancelled:
-                store.save(source, account, obs_id, status=status.NEEDS_REVIEW, write_ref={})
+                self._save(entry, status=status.NEEDS_REVIEW, write_ref={})
                 raise
             # Saved here so that closing the window can't lose track of the ID.
-            store.save(source, account, obs_id, write_ref=ref, posted_at=when)
+            self._save(entry, write_ref=ref, posted_at=when)
             return ref, when
 
         def done(result: tuple[dict[str, Any], float]) -> None:
@@ -963,7 +1077,7 @@ class DNAVisionWindow(QMainWindow):
         if target is not None and target.taxon_id == entry.taxon_id:
             self.statusBar().showMessage(f"It is already identified as {entry.name}.", 8000)
             return
-        if self.on_inat:
+        if entry.on_inat:
             self._replace_inat(entry, target)
         else:
             self._replace_mo(entry, target)
@@ -986,7 +1100,7 @@ class DNAVisionWindow(QMainWindow):
             return
         undo = self.manager.queue_deletion if recent else self.manager.queue_withdrawal
         result = undo(
-            account_login=self.account,
+            account_login=entry.account,
             observation_id=entry.obs_id,
             observation_uuid=str(action["observation_uuid"]),
             identification_uuid=uuid,
@@ -1022,7 +1136,7 @@ class DNAVisionWindow(QMainWindow):
 
     def _undone(self, entry: _Entry, note: str, target: Target | None = None) -> None:
         """The old ID is out of the way. A given ``target`` means that it isn't."""
-        still_there = target is not None and self.on_inat
+        still_there = target is not None and entry.on_inat
         if target is None and entry.then:
             target = entry.then[0]
         entry.undo_id, entry.then, entry.busy = 0, None, ""
@@ -1036,6 +1150,7 @@ class DNAVisionWindow(QMainWindow):
         self._save(entry, status=status.REMOVED, write_ref={}, posted_at=None)
         self._place(entry)
         self._redraw(entry)
+        self._sync_linked(entry)
 
     def _replace_mo(self, entry: _Entry, target: Target | None) -> None:
         ref = dict(entry.write_ref or {})
@@ -1057,6 +1172,127 @@ class DNAVisionWindow(QMainWindow):
         entry.busy, entry.note = "", str(exc)
         self._place(entry)
         self._redraw(entry)
+
+    # -- the linked record on the other site --------------------------------------------
+
+    def _identify_linked(self) -> None:
+        """The user wants it there whatever Vision made of its photos."""
+        if self.current is not None and self.link_button.isVisibleTo(self) and self.link_button.isEnabled():
+            self._sync_linked(self.current, asked=True)
+
+    def _can_link(self, entry: _Entry) -> bool:
+        """The ID stands here, and could still be made on the linked record."""
+        mirror = entry.mirror
+        return bool(
+            entry.parent is None
+            and entry.linked_id
+            and self.engine is not None
+            and self.engine.other is not None
+            and entry.is_posted
+            and entry.posted_at
+            and not entry.busy
+            and not (mirror and (mirror.busy or mirror.is_posted or mirror.status == status.ALREADY))
+        )
+
+    def _sync_linked(self, entry: _Entry, *, asked: bool = False) -> None:
+        """Give the linked record the name that was just confirmed here, or take our ID
+        back there when it was deleted here."""
+        if entry.parent is not None or not entry.linked_id:
+            return
+        if self.engine is None or self.engine.other is None:
+            return
+        mirror = entry.mirror
+        live = mirror is not None and mirror.is_posted
+        if not entry.is_posted:
+            if live:
+                self._replace(mirror, None)
+            return
+        if entry.busy or not entry.posted_at:
+            return
+        name = entry.name
+        if live and not mirror.busy and same_name(mirror.name, name):
+            return
+        if mirror is None:
+            holder = self.mirrors.get(entry.linked_id)
+            if holder is not None:
+                self._tell(f"{holder.where} is already linked to #{holder.parent.obs_id}.")
+                return
+            mirror = self._new_mirror(entry)
+        if not live and not asked and not entry.linked_same:
+            mirror.note = "not identified: Vision doesn’t see the same fungus in its photos"
+            self._place(entry)
+            self._redraw(entry)
+            return
+        mirror.ticket += 1
+        ticket = mirror.ticket
+        if not live:
+            mirror.busy, mirror.note = "looking up the name…", ""
+        self._place(entry)
+        self._redraw(entry)
+        site, linked_id = self.engine.other, entry.linked_id
+
+        def find() -> tuple[Any, Target | None, str]:
+            subject = site.load_linked(linked_id, self.cancelled.is_set)
+            if subject is None:
+                raise LookupError("the linked record couldn’t be loaded")
+            return (subject, *site.resolve(name, subject, self.cancelled.is_set))
+
+        def found(result: tuple[Any, Target | None, str]) -> None:
+            if ticket != mirror.ticket:
+                return
+            subject, target, problem = result
+            if not live:
+                mirror.busy = ""
+            if not entry.is_posted or not same_name(entry.name, name):
+                self._place(entry)  # changed meanwhile; it syncs again when settled
+                return
+            mirror.uuid, mirror.automatic = subject.uuid, entry.automatic
+            mine = [r.name for r in subject.my_identifications]
+            automatic = entry.status == status.IDENTIFIED and not asked
+            if live:
+                self._replace(mirror, target)
+                if target is None:
+                    self._tell(f"{problem}, so your ID on {mirror.where} is being removed.")
+                return
+            if any(same_name(n, name) for n in mine):
+                mirror.status, mirror.note = status.ALREADY, ""
+                if not self.store.known_ids(mirror.source, mirror.account, [mirror.obs_id]):
+                    self._save(mirror, status=status.ALREADY)
+            elif target is None:
+                mirror.note = f"not identified: {problem}"
+            elif mine and automatic:
+                mirror.note = f"not identified: you called it {mine[0]} there"
+            else:
+                self._post(mirror, target, status.IDENTIFIED if automatic else status.APPROVED)
+                return
+            self._place(entry)
+            self._redraw(entry)
+
+        def lost(exc: Exception) -> None:
+            if ticket != mirror.ticket:
+                return
+            if not live:
+                mirror.busy = ""
+            mirror.note = f"not {'changed' if live else 'identified'}: {exc}"
+            self._place(entry)
+            self._redraw(entry)
+
+        self._run(self.reads, find, found, lost)
+
+    def _linked_text(self, entry: _Entry) -> str:
+        """One line about the linked record, or nothing if there is nothing to say."""
+        if not entry.linked_id or not self.other_account:
+            return ""
+        mirror = entry.mirror
+        label = f"{SOURCE_LABELS[self.other_source]} #{entry.linked_id}"
+        if mirror is None:
+            return f"{label}: not identified yet" if entry.is_posted and entry.posted_at else ""
+        if mirror.busy:
+            return f"{label}: {mirror.busy}"
+        if mirror.is_posted:
+            other = "" if same_name(mirror.name, entry.name) else f" as {mirror.name}"
+            return f"{label}: identified{other}" + (f" ({mirror.note})" if mirror.note else "")
+        return f"{label}: {mirror.note or _STATUS_TEXT.get(mirror.status, '')}"
 
     # -- what the user can do -------------------------------------------------------
 
@@ -1162,7 +1398,12 @@ class DNAVisionWindow(QMainWindow):
         answer = QMessageBox.question(
             self,
             f"{verb} ID",
-            f"{verb} your ID of {entry.name} on #{entry.obs_id} without adding another?",
+            f"{verb} your ID of {entry.name} on #{entry.obs_id} without adding another?"
+            + (
+                f" Your ID on {entry.mirror.where} goes too."
+                if entry.mirror and entry.mirror.is_posted
+                else ""
+            ),
         )
         if answer == QMessageBox.StandardButton.Yes:
             self._replace(entry, None)
@@ -1199,10 +1440,11 @@ class DNAVisionWindow(QMainWindow):
         self._tell(f"Loading #{entry.obs_id}…")
 
         def opened(prepared: Prepared) -> None:
-            entry.prepared = prepared
+            self._attach(entry, prepared)
             if entry.status == status.NEEDS_REVIEW:
                 entry.score = prepared.assessment.score
                 entry.name = prepared.assessment.dna_name or entry.name
+                self._save(entry, score=entry.score, evidence=prepared.evidence())
                 self._place(entry)
             if self.opening == entry.obs_id:
                 self.statusBar().clearMessage()
@@ -1230,6 +1472,7 @@ class DNAVisionWindow(QMainWindow):
 
     def _place(self, entry: _Entry) -> None:
         """Put the entry in the list its status belongs to, newest on top."""
+        entry = entry.parent or entry
         wanted = (
             self.review_list
             if entry.status == status.NEEDS_REVIEW
@@ -1250,6 +1493,8 @@ class DNAVisionWindow(QMainWindow):
         text = f"{score}  {entry.name or 'No name'}\n#{entry.obs_id} · {state}"
         if entry.note:
             text += f"\n{entry.note}"
+        if linked := self._linked_text(entry):
+            text += f"\n{linked}"
         item.setText(text)
         item.setForeground(QColor(self._color(entry)))
         item.setToolTip(text)
@@ -1257,6 +1502,8 @@ class DNAVisionWindow(QMainWindow):
 
     def _color(self, entry: _Entry) -> str:
         if entry.note and not entry.busy:
+            return AMBER
+        if entry.is_posted and entry.mirror and entry.mirror.note and not entry.mirror.busy:
             return AMBER
         if entry.is_posted:
             return AMBER if entry.busy else GREEN
@@ -1316,9 +1563,10 @@ class DNAVisionWindow(QMainWindow):
         self._images.clear()
         self._wanted.clear()
         self.strip.clear()
-        photos = entry.prepared.subject.photos
+        photos = self._current_photos()
         for index, photo in enumerate(photos):
-            thumb = QListWidgetItem(str(index + 1))
+            site = "" if photo.source == self.config.source else {SOURCE_MO: "MO ", SOURCE_INAT: "iNat "}[photo.source]
+            thumb = QListWidgetItem(f"{site}{index + 1}")
             self.strip.addItem(thumb)
             self._request_photo(photo, "thumb")
         self.strip.setVisible(len(photos) > 1)
@@ -1329,9 +1577,11 @@ class DNAVisionWindow(QMainWindow):
             self.panel.show_no_photo()
 
     def _redraw(self, entry: _Entry) -> None:
+        entry = entry.parent or entry
         if entry is not self.current or entry.prepared is None:
             return
         subject = entry.prepared.subject
+        linked = self._linked_text(entry)
         score = entry.score if entry.score is not None else entry.prepared.assessment.score
         color = GREEN if score >= self.cutoff.value() else AMBER if score >= 50 else RED
         self.score.setText(str(score))
@@ -1350,6 +1600,7 @@ class DNAVisionWindow(QMainWindow):
             f"<span style='color:{self._color(entry)}'>{html.escape(state)}</span>"
             + (f"<br><span style='color:{AMBER}'>{html.escape(entry.note)}</span>" if entry.note else "")
             + f"<br>Now: {html.escape(subject.current_name)}<br>{details}"
+            + (f"<br>{html.escape(linked)}" if linked else "")
         )
         self.info.setHtml(self._info_html(entry))
         self._refresh_names(entry)
@@ -1396,6 +1647,8 @@ class DNAVisionWindow(QMainWindow):
         self.skip_button.setEnabled(bool(entry and entry.status == status.NEEDS_REVIEW and not entry.busy))
         self.delete_button.setEnabled(bool(entry and entry.is_posted and not entry.undo_id))
         self.open_button.setEnabled(entry is not None)
+        self.link_button.setVisible(bool(entry and self._can_link(entry)))
+        self.link_button.setText(f"Identify on {SOURCE_LABELS[self.other_source]} too (L)")
         self.run_button.setEnabled(self.engine is not None)
         if not self.automatic:
             self.run_button.setText(f"Identify {self.config.auto_count or 25} more (Space)")
@@ -1442,25 +1695,22 @@ class DNAVisionWindow(QMainWindow):
             parts.append("<p>No match in MycoMap.</p>")
 
         parts.append("<h3>MycoMap Vision</h3>")
-        key = name_key(assessment.dna_name)
-        rows = "".join(
-            f"<tr><td align='right'>{chance:.0%}&nbsp;</td><td>"
-            + (f"<b style='color:{GREEN}'>{esc(name)}</b>" if name_key(name) == key else esc(name))
-            + "</td></tr>"
-            for name, chance in vision_names(prepared.vision, "species")[:5]
-        )
-        parts.append(f"<table>{rows}</table>" if rows else "<p>No names.</p>")
-
+        parts.append(_vision_html(prepared.vision, assessment.dna_name))
         parts.append(f"<h3>Identifications and comments ({len(subject.remarks)})</h3>")
-        for index, remark in reversed(list(enumerate(subject.remarks))):
-            who = esc(remark.login or "?") + (" (you)" if remark.is_mine else "")
-            style = f"color:{RED}" if index in assessment.flagged else ""
-            head = f"<b>{who}</b> <span style='color:#999'>{esc(remark.when[:10])}</span>"
-            if remark.is_identification:
-                name = esc(remark.name)
-                head += f": {name if remark.current else f'<s>{name}</s>'}"
-            body = esc(remark.body).replace("\n", "<br>")
-            parts.append(f"<p style='{style}'>{head}{'<br>' + body if body else ''}</p>")
+        parts.append(_remarks_html(subject.remarks, assessment.flagged))
+        linked = prepared.linked
+        if linked is not None:
+            there = linked.subject
+            same = "Vision sees the same fungus there" if linked.same else "Vision doesn’t see the same fungus there"
+            parts.append(
+                f"<h3>Linked: <a href='{esc(there.url)}'>{SOURCE_LABELS[there.source]} #{there.obs_id}</a></h3>"
+                f"<p style='color:{GREEN if linked.same else RED}'>{same}.</p>"
+                f"<p>Now: {esc(there.current_name)} · {esc(there.observed_on)}</p>"
+                + _vision_html(linked.vision, assessment.dna_name)
+                + _remarks_html(there.remarks, assessment.linked_flagged)
+            )
+        elif len(subject.linked) > 1:
+            parts.append("<p>It links to several records on the other site, so none is identified.</p>")
         if subject.description:
             text = esc(subject.description[:1500]).replace("\n", "<br>")
             parts.append(f"<h3>Notes</h3><p>{text}</p>")
@@ -1480,7 +1730,10 @@ class DNAVisionWindow(QMainWindow):
             data = self.cache.get(photo.photo_id, size)
             if data is None:
                 try:
-                    data = self.engine.site.fetch_photo(url, self.cancelled.is_set)
+                    site = self.engine.site
+                    if photo.source != site.source:
+                        site = self.engine.other
+                    data = site.fetch_photo(url, self.cancelled.is_set)
                 except Exception as exc:
                     error = exc
                     if self.cancelled.is_set():
@@ -1491,7 +1744,7 @@ class DNAVisionWindow(QMainWindow):
         raise error or FileNotFoundError("No photo address")
 
     def _request_photo(self, photo: Photo, kind: str) -> None:
-        key = (photo.photo_id, kind)
+        key = (photo.key, kind)
         if key in self._images or key in self._wanted:
             return
         self._wanted.add(key)
@@ -1513,7 +1766,7 @@ class DNAVisionWindow(QMainWindow):
                         )
                 except Exception as exc:
                     log.debug("Photo %s failed: %s", photo.photo_id, type(exc).__name__)
-            self.signals.photo.emit(photo.photo_id, kind, image, size)
+            self.signals.photo.emit(photo.key, kind, image, size)
 
         self.photos.start(work, 1 if kind == "full" else 0)
 
@@ -1523,7 +1776,7 @@ class DNAVisionWindow(QMainWindow):
             return
         self._wanted.discard(key)
         photos = self._current_photos()
-        index = next((i for i, p in enumerate(photos) if p.photo_id == photo_id), -1)
+        index = next((i for i, p in enumerate(photos) if p.key == photo_id), -1)
         if index < 0:
             return
         if not image.isNull():
@@ -1538,8 +1791,11 @@ class DNAVisionWindow(QMainWindow):
                 self.panel.set_photo(photo_id, QPixmap.fromImage(image), size)
 
     def _current_photos(self) -> tuple[Photo, ...]:
+        """The observation's own, then the linked record's to compare with."""
         prepared = self.current.prepared if self.current else None
-        return prepared.subject.photos if prepared else ()
+        if prepared is None:
+            return ()
+        return prepared.subject.photos + (prepared.linked.subject.photos if prepared.linked else ())
 
     def _show_photo(self, index: int) -> None:
         photos = self._current_photos()
@@ -1551,18 +1807,18 @@ class DNAVisionWindow(QMainWindow):
         self.photo_index = index
         photo = photos[index]
         self.strip.setCurrentRow(index)
-        self.panel.begin_photo(photo.photo_id)
-        loaded = self._images.get((photo.photo_id, "full"))
+        self.panel.begin_photo(photo.key)
+        loaded = self._images.get((photo.key, "full"))
         if loaded:
-            self.panel.set_photo(photo.photo_id, QPixmap.fromImage(loaded[0]), loaded[1])
+            self.panel.set_photo(photo.key, QPixmap.fromImage(loaded[0]), loaded[1])
         else:
-            self.panel.show_loading(photo.photo_id)
+            self.panel.show_loading(photo.key)
             self._request_photo(photo, "full")
 
     def _retry_photo(self) -> None:
         photos = self._current_photos()
         if 0 <= self.photo_index < len(photos):
-            self.panel.show_retrying(photos[self.photo_index].photo_id)
+            self.panel.show_retrying(photos[self.photo_index].key)
             self._request_photo(photos[self.photo_index], "full")
 
     # -- sound and closing ---------------------------------------------------------------------------
@@ -1586,7 +1842,7 @@ class DNAVisionWindow(QMainWindow):
         self.close()
         # A Mushroom Observer write in progress reads its result back; let it finish,
         # or the ID it made could not be corrected later.
-        if not self.on_inat:
+        if self.mo_client is not None:
             self.writes.waitForDone(20000)
 
     def closeEvent(self, event) -> None:
@@ -1595,9 +1851,35 @@ class DNAVisionWindow(QMainWindow):
         self._wanted.clear()
         for pool in (self.reads, self.photos, self.writes):
             retire_pool(pool)
-        for obs_id in tuple(self.unsent):  # dropped with the pool's queue
-            self._save(self.entries[obs_id], status=status.NEEDS_REVIEW, write_ref={})
+        for entry in tuple(self.unsent):  # dropped with the pool's queue
+            self._save(entry, status=status.NEEDS_REVIEW, write_ref={})
         super().closeEvent(event)
+
+
+def _vision_html(vision: dict[str, Any], dna_name: str) -> str:
+    key = name_key(dna_name)
+    rows = "".join(
+        f"<tr><td align='right'>{chance:.0%}&nbsp;</td><td>"
+        + (f"<b style='color:{GREEN}'>{html.escape(name)}</b>" if name_key(name) == key else html.escape(name))
+        + "</td></tr>"
+        for name, chance in vision_names(vision, "species")[:5]
+    )
+    return f"<table>{rows}</table>" if rows else "<p>No names.</p>"
+
+
+def _remarks_html(remarks: tuple[Remark, ...], flagged: frozenset[int]) -> str:
+    """Newest first, with the ones that count against the barcode in red."""
+    parts = []
+    for index, remark in reversed(list(enumerate(remarks))):
+        who = html.escape(remark.login or "?") + (" (you)" if remark.is_mine else "")
+        style = f"color:{RED}" if index in flagged else ""
+        head = f"<b>{who}</b> <span style='color:#999'>{html.escape(remark.when[:10])}</span>"
+        if remark.is_identification:
+            name = html.escape(remark.name)
+            head += f": {name if remark.current else f'<s>{name}</s>'}"
+        body = html.escape(remark.body).replace("\n", "<br>")
+        parts.append(f"<p style='{style}'>{head}{'<br>' + body if body else ''}</p>")
+    return "".join(parts)
 
 
 def write_chime(path: Path) -> None:

@@ -465,6 +465,7 @@ ones set aside come up for you to decide.
 | `S` | Skip an observation that needs review |
 | `Del` | Delete your ID |
 | `O` | Open the observation in the browser |
+| `L` | Post the ID on the linked record of the other site, when it wasn't done automatically |
 | `←` / `→` | Previous / next photo |
 
 Click an entry on the left to go back to it. The run pauses while you look and goes on
@@ -472,17 +473,33 @@ when you have corrected it or press `Space`; nothing is posted unseen. Correctin
 less than 24 hours old **deletes** it and posts the new one, so the mistake leaves no
 trace. An older one is superseded and shows as withdrawn.
 
-**The score.** Agreement starts at 85, plus up to 15 for Vision's confidence.
+**Linked records.** When an iNaturalist observation has a `Mushroom Observer URL`
+field, or a Mushroom Observer record has an iNaturalist link, the same ID is made there
+too, on Mushroom Observer with an “I'd Call It That” vote. A link can be wrong, so Vision
+looks at that record's own photos first, and they appear after the observation's own to
+compare. If Vision sees a different fungus there, if the dates are more than a day apart,
+or if you called it something else there, the observation waits for you. Accepting it then
+identifies the linked record only if Vision saw the same fungus in both; `L` does it
+anyway. Correcting or deleting the ID does the same on both sites. If the other site
+doesn't have the name, only the first is identified. This needs accounts on both sites:
+enter your Mushroom Observer key in the setup even for an iNaturalist run. Each linked
+record takes a Vision lookup of its own, once. URLs in notes don't count as links, and
+with several links none is identified.
+
+**The score.** Agreement starts at 100. Vision's doubt takes off up to 40: at 80%
+confidence 92 is left, at 60% 84, at 30% 72. With the default cutoff of 85, a clean
+barcode is therefore posted automatically when Vision is at least 63% sure.
 
 | What | Effect |
 | --- | --- |
+| Vision is less sure of the linked record's photos | the lower of the two counts |
 | Best match with another specimen is 99.5–99.8% | −6 to −12 |
 | Best match is below 99.5% | −30, always reviewed |
 | Some close matches have another name | up to −12 |
 | Only one other specimen has the name | −8 |
 | The barcode matches several names, or the 5.8S gene isn't found | −30 / −25, always reviewed |
-| Vision's first choice is another name | 5 to 80 in total, always reviewed |
-| Someone questions the sequence (mismatch, contamination, swapped tube…) | −45, always reviewed |
+| Vision's first choice is another name, here or on the linked record | 5 to 70 in total, always reviewed |
+| Someone questions the sequence (mismatch, contamination, swapped tube…), here or on the linked record | −45, always reviewed |
 | Someone proposed another name after the autovalidation comment, or after the sequence was added on Mushroom Observer | −35 |
 | `ID Update Needed` is Yes | −40, always reviewed |
 | A name field on the observation has another name | −25 |
@@ -495,7 +512,8 @@ record on the other site.
 **Is it ITS?** A Mushroom Observer sequence can have any label, so the bases decide: a
 sequence counts as ITS when it contains part of the 5.8S gene, which lies between ITS1
 and ITS2. A match alone isn't enough, because many references run on into LSU.
-Sequences on Mushroom Observer that give only an accession number are left alone.
+A Mushroom Observer sequence that gives only a GenBank or ENA accession is read from NCBI
+and kept, and goes through the same check. UNITE accessions are left alone.
 
 **What is remembered.** iNaturalist and Mushroom Observer each have a permanent list of
 what was identified, skipped or passed over, per account, in `dna_vision.db` beside the

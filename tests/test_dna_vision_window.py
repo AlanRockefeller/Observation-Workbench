@@ -15,12 +15,15 @@ from dna_vision_fakes import (
     LOGIN,
     MUSCARIA,
     PANTHERINA,
+    FakeGenBank,
     FakeINat,
     FakeMO,
     FakeVision,
     dna,
     ident,
     its,
+    link_to_inat,
+    link_to_mo,
     mo_name,
     mo_observation,
     observation,
@@ -84,18 +87,20 @@ class WindowCase(unittest.TestCase):
             self.app.processEvents()
             time.sleep(0.005)
 
-    def build(self, source, site, seen, answer=None, *, count=5, cutoff=85, login=LOGIN):
+    def build(self, source, site, seen, answer=None, *, count=5, cutoff=85, login=LOGIN, other=None):
         engine = DNAVisionEngine(
-            site, self.store, lambda: "token", vision=seen, lookup=lambda b, x: dict(answer or dna())
+            site, self.store, lambda: "token", other=other, vision=seen, lookup=lambda b, x: dict(answer or dna())
         )
         window = ui.DNAVisionWindow(
-            DNAVisionConfig(source, cutoff, count, mo_login=LOGIN),
+            DNAVisionConfig(
+                source, cutoff, count, mo_login=LOGIN, mo_api_key="key" if other else ""
+            ),
             login=login,
             settings=self.settings,
             client=getattr(self, "inat", None),
             cache=mock.Mock(get=mock.Mock(return_value=None)),
             store=self.store,
-            manager=getattr(self, "manager", None),
+            manager=getattr(self, "manager", None) or mock.Mock(),
             read_token=lambda: "jwt",
             pending=lambda: None,
             mo_client=getattr(self, "mo", None),
@@ -262,7 +267,7 @@ class MOWindowTests(WindowCase):
         names = [mo_name(20, "Amanita muscaria"), mo_name(21, "Amanita pantherina")]
         self.mo = FakeMO(mo_observation(1, [{"id": 1, "bases": its(1)}]), names=names)
         self.settings = mock.Mock(cache_dir=self.dir, mycomap_vision_token="token")
-        window = self.build("mo", MOSite(self.mo, LOGIN, 7), FakeVision({1: GOOD}), login="")
+        window = self.build("mo", MOSite(self.mo, LOGIN, 7, store=self.store, genbank=FakeGenBank()), FakeVision({1: GOOD}), login="")
         window.namer = MONamer(self.mo, 7, "key")
         done = lambda: not window.automatic and not any(e.busy for e in window.entries.values())  # noqa: E731
         self.until(done)
@@ -275,6 +280,104 @@ class MOWindowTests(WindowCase):
         )
         self.assertEqual(self.store.get("mo", LOGIN, 1).status, status.CORRECTED)
         self.assertEqual(self.store.counts("inat", LOGIN), {})
+
+
+class LinkedWindowTests(WindowCase):
+    """An ID and its copy on the other site stay in step."""
+
+    NAMES = [mo_name(20, "Amanita muscaria"), mo_name(21, "Amanita pantherina")]
+
+    def start(self, source, there=GOOD, *, names=None):
+        self.inat = FakeINat(link_to_mo(observation(500, its(1)), 55))
+        self.mo = FakeMO(
+            mo_observation(55, [{"id": 1, "bases": its(1)}], external_links=link_to_inat(500)),
+            names=self.NAMES if names is None else names,
+        )
+        self.manager = IdentifyActionManager(
+            self.inat, self.db, lambda: SimpleNamespace(api_token="jwt", login=LOGIN)
+        )
+        inat = INatSite(self.inat, LOGIN, lambda: "jwt")
+        mo = MOSite(self.mo, LOGIN, 7, store=self.store, genbank=FakeGenBank())
+        on_inat = source == "inat"
+        self.seen = FakeVision({500: GOOD if on_inat else there, 55: there if on_inat else GOOD})
+        window = self.build(source, *((inat,) if on_inat else (mo,)), self.seen, other=mo if on_inat else inat)
+        window.namer = MONamer(self.mo, 7, "key")
+        self.until(lambda: self.settled(window))
+        return window
+
+    def settled(self, window):
+        everything = [*window.entries.values(), *window.mirrors.values()]
+        return not window.automatic and not window._jobs and not any(e.busy for e in everything)
+
+    def mo_names(self):
+        return [n["name"]["name"] for n in self.mo.observations_by_id[55]["namings"]]
+
+    def test_inat_first_then_mo_with_full_confidence(self):
+        window = self.start("inat")
+        self.assertEqual(self.inat.mine(500), [("Amanita muscaria", True)])
+        self.assertEqual(self.mo.writes[0][:4], ("propose", 55, 20, 3.0))
+        self.assertEqual(self.store.get("mo", LOGIN, 55).status, status.LINKED)
+        self.assertEqual(self.store.known_ids("mo", LOGIN, [55]), {55})
+        # A correction reaches both, and leaves no trace on either.
+        window._apply(window.entries[500], WRONG)
+        self.until(lambda: self.settled(window))
+        self.assertEqual(self.inat.mine(500), [("Amanita pantherina", True)])
+        self.assertEqual(self.mo_names(), ["Amanita pantherina"])
+        with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            window._show(window.entries[500])
+            window._delete()
+        self.until(lambda: self.settled(window))
+        self.assertEqual((self.inat.mine(500), self.mo_names()), ([], []))
+
+    def test_mo_first_then_inat(self):
+        window = self.start("mo")
+        self.assertEqual(self.mo_names(), ["Amanita muscaria"])
+        self.assertEqual(self.inat.mine(500), [("Amanita muscaria", True)])
+        window._apply(window.entries[55], Target(21, "Amanita pantherina"))
+        self.until(lambda: self.settled(window))
+        self.assertEqual(self.inat.mine(500), [("Amanita pantherina", True)])
+        self.assertEqual([w[0] for w in self.inat.writes], ["identify", "delete", "identify"])
+
+    def test_a_different_fungus_there_is_left_alone(self):
+        window = self.start("inat", vision(("Russula emetica", 0.9)))
+        self.assertEqual((self.inat.writes, self.mo.writes), ([], []))
+        self.assertEqual(window.current.status, status.NEEDS_REVIEW)
+        window._approve()
+        self.until(lambda: self.settled(window))
+        self.assertEqual(self.inat.mine(500), [("Amanita muscaria", True)])
+        self.assertEqual(self.mo.writes, [])
+        # Unless the user says so.
+        window._show(window.entries[500])
+        window._identify_linked()
+        self.until(lambda: self.settled(window))
+        self.assertEqual(self.mo_names(), ["Amanita muscaria"])
+
+    def test_a_name_the_other_site_lacks(self):
+        window = self.start("inat", names=self.NAMES[1:])
+        self.assertEqual(self.inat.mine(500), [("Amanita muscaria", True)])
+        self.assertEqual(self.mo.writes, [])
+        self.assertIn("isn't on Mushroom Observer", window._linked_text(window.entries[500]))
+        self.assertIsNone(self.store.get("mo", LOGIN, 55))
+
+    def test_correcting_to_a_name_the_other_site_lacks_removes_the_wrong_one(self):
+        window = self.start("inat", names=self.NAMES[:1])
+        window._apply(window.entries[500], WRONG)
+        self.until(lambda: self.settled(window))
+        self.assertEqual(self.mo_names(), [])
+
+    def test_the_copy_is_remembered_and_can_still_be_corrected(self):
+        self.start("inat").close()
+        inat = INatSite(self.inat, LOGIN, lambda: "jwt")
+        mo = MOSite(self.mo, LOGIN, 7, store=self.store, genbank=FakeGenBank())
+        again = self.build("inat", inat, self.seen, other=mo)
+        again.namer = MONamer(self.mo, 7, "key")
+        self.assertTrue(again.entries[500].mirror.is_posted)
+        self.until(lambda: self.settled(again))
+        again._item_clicked(again.items[500])
+        self.until(lambda: again.current is again.entries[500])
+        again._apply(again.entries[500], WRONG)
+        self.until(lambda: self.settled(again))
+        self.assertEqual(self.mo_names(), ["Amanita pantherina"])
 
 
 if __name__ == "__main__":

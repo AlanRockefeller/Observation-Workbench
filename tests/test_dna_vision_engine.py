@@ -8,6 +8,7 @@ from dna_vision_fakes import (
     LOGIN,
     MUSCARIA,
     PANTHERINA,
+    FakeGenBank,
     FakeINat,
     FakeMO,
     FakeVision,
@@ -15,6 +16,8 @@ from dna_vision_fakes import (
     dna,
     ident,
     its,
+    link_to_inat,
+    link_to_mo,
     lsu,
     mo_name,
     mo_observation,
@@ -51,13 +54,13 @@ class EngineCase(unittest.TestCase):
         self.passed = []
         self.lookups = []
 
-    def engine(self, site, seen, answer=None):
+    def engine(self, site, seen, answer=None, other=None):
         def lookup(bases, exclude):
             self.lookups.append((bases, tuple(exclude)))
             return dict(answer(bases) if callable(answer) else answer or dna())
 
         return DNAVisionEngine(
-            site, self.store, lambda: "token", vision=seen, lookup=lookup,
+            site, self.store, lambda: "token", other=other, vision=seen, lookup=lookup,
             events=EngineEvents(passed_over=lambda *args: self.passed.append(args)),
         )
 
@@ -112,8 +115,7 @@ class INatEngineTests(EngineCase):
         self.assertEqual({p[1] for p in self.passed}, {status.NOT_ITS})
 
     def test_the_find_cannot_confirm_itself(self):
-        linked = observation(1, its(1))
-        linked["ofvs"].append({"name": "Mushroom Observer URL", "value": "https://mushroomobserver.org/obs/55"})
+        linked = link_to_mo(observation(1, its(1)), 55)
         self.drain(self.engine(self.site(linked), FakeVision({1: GOOD})))
         self.assertEqual(set(self.lookups[0][1]), {"inat:1", "mo:55"})
 
@@ -155,7 +157,9 @@ class MOEngineTests(EngineCase):
 
     def site(self, *observations):
         self.mo = FakeMO(*observations, names=self.NAMES)
-        return MOSite(self.mo, LOGIN, 7)
+        self.genbank = FakeGenBank(OK123456=its(3), MK000001=lsu(9))
+        self.warnings = []
+        return MOSite(self.mo, LOGIN, 7, store=self.store, genbank=self.genbank, warn=self.warnings.append)
 
     def test_only_its_sequences_whatever_their_label(self):
         site = self.site(
@@ -164,12 +168,54 @@ class MOEngineTests(EngineCase):
                 {"id": 2, "locus": "MyLabel 42", "bases": ">x\n" + its(2)},
                 {"id": 3, "locus": "tef1", "bases": lsu(3)},
             ]),
-            mo_observation(3, [{"id": 4, "locus": "ITS", "accession": "OK123456"}]),
+            mo_observation(3, [{"id": 4, "locus": "ITS", "archive": "UNITE", "accession": "UDB0123456"}]),
         )
         (prepared,) = self.drain(self.engine(site, FakeVision({2: GOOD})))
         self.assertEqual((prepared.obs_id, prepared.target.taxon_id), (2, 20))
         self.assertEqual([bases for bases, _x in self.lookups], [its(2)])
         self.assertTrue(prepared.subject.photos[0].urls[0][1].endswith("/images/1280/20.jpg"))
+
+    def test_accessions_are_read_from_genbank_once(self):
+        site = self.site(
+            mo_observation(3, [{"id": 4, "locus": "whatever", "archive": "GenBank", "accession": "OK123456.1"}]),
+            mo_observation(4, [{"id": 5, "locus": "ITS?", "archive": "ENA", "accession": "MK000001"}]),
+            mo_observation(5, [{"id": 6, "locus": "x", "archive": "GenBank", "accession": "ZZ999999"}]),
+        )
+        (prepared,) = self.drain(
+            self.engine(site, FakeVision({3: GOOD, 4: GOOD}), lambda b: dna() if b == its(3) else {"status": "none", "others": []})
+        )
+        self.assertEqual(prepared.obs_id, 3)
+        self.assertEqual(self.lookups[-1][0], its(3))
+        asked = sorted(a for batch in self.genbank.asked for a in batch)
+        self.assertEqual(asked, ["MK000001", "OK123456", "ZZ999999"])
+
+    def test_genbank_trouble_leaves_them_for_later(self):
+        site = self.site(
+            mo_observation(3, [{"id": 4, "archive": "GenBank", "accession": "OK123456"}]),
+            mo_observation(2, [{"id": 2, "bases": its(2)}]),
+        )
+        self.genbank.down = True
+        self.assertEqual([p.obs_id for p in self.drain(self.engine(site, FakeVision({2: GOOD})))], [2])
+        self.assertTrue(self.warnings)
+        self.assertIsNone(self.store.get("mo", LOGIN, 3))
+
+    def test_the_linked_record_is_checked_by_vision_too(self):
+        site = self.site(mo_observation(1, [{"id": 1, "bases": its(1)}], external_links=link_to_inat(500)))
+        for there, same in ((GOOD, True), (vision(("Russula emetica", 0.9)), False)):
+            inat = INatSite(FakeINat(observation(500 if same else 501, "")), LOGIN, lambda: "jwt")
+            if not same:
+                site.client.observations_by_id[1]["external_links"] = link_to_inat(501)
+            seen = FakeVision({1: GOOD, 500: there, 501: there})
+            (prepared,) = self.drain(self.engine(site, seen, other=inat))
+            self.assertEqual((prepared.linked.same, prepared.assessment.automatic(85)), (same, same))
+            self.assertEqual(prepared.linked.target.taxon_id, MUSCARIA["id"])
+
+    def test_only_a_real_link_counts(self):
+        several = mo_observation(1, [{"id": 1, "bases": its(1)}], external_links=[*link_to_inat(500), *link_to_inat(501)])
+        notes = mo_observation(2, [{"id": 2, "bases": its(2)}], notes="like https://www.inaturalist.org/observations/500")
+        inat = INatSite(FakeINat(observation(500, "")), LOGIN, lambda: "jwt")
+        found = self.drain(self.engine(self.site(several, notes), FakeVision({1: GOOD, 2: GOOD}), other=inat))
+        self.assertEqual([(p.linked, p.linked_id) for p in found], [(None, 0), (None, 0)])
 
     def test_two_its_sequences_that_disagree(self):
         site = self.site(mo_observation(1, [{"id": 1, "bases": its(1)}, {"id": 2, "bases": its(2)}]))

@@ -6,6 +6,7 @@ from dna_vision_fakes import dna, vision
 
 from observation_workbench.services.dna_vision import (
     Assessment,
+    Photo,
     Remark,
     Subject,
     Target,
@@ -13,6 +14,7 @@ from observation_workbench.services.dna_vision import (
     clean_name,
     is_autovalidation,
     mentions_sequence_trouble,
+    same_fungus,
     same_name,
 )
 
@@ -51,14 +53,19 @@ class NameTests(unittest.TestCase):
 class ScoreTests(unittest.TestCase):
     def test_agreement_is_automatic(self):
         result = score()
-        self.assertEqual(result.score, 97)
+        self.assertEqual(result.score, 92)
         self.assertTrue(result.automatic(CUTOFF))
-        self.assertFalse(result.automatic(98))
+        self.assertFalse(result.automatic(93))
+
+    def test_a_hesitant_vision_goes_to_review(self):
+        scores = [score(seen=vision(("Amanita muscaria", c))).score for c in (1.0, 0.7, 0.6, 0.3, 0.05)]
+        self.assertEqual(scores, [100, 88, 84, 72, 62])
+        self.assertEqual([s >= CUTOFF for s in scores], [True, True, False, False, False])
 
     def test_identity_below_998_lowers_the_score_but_can_pass(self):
         result = score(barcode=dna(identity=99.7))
-        self.assertLess(result.score, score().score)
-        self.assertTrue(result.automatic(CUTOFF))
+        self.assertEqual(result.score, 92 - 8)
+        self.assertTrue(result.automatic(80))
 
     def test_identity_below_995_always_needs_a_person(self):
         result = score(barcode=dna(identity=99.4), seen=vision(("Amanita muscaria", 1.0)))
@@ -82,8 +89,8 @@ class ScoreTests(unittest.TestCase):
         self.assertTrue(result.agrees)
 
     def test_split_weak_and_doubtful_barcodes(self):
-        self.assertEqual(score(barcode=dna(votes=7, total=10)).score, 97 - 12)
-        self.assertEqual(score(barcode=dna(votes=1, total=1)).score, 97 - 8)
+        self.assertEqual(score(barcode=dna(votes=7, total=10)).score, 92 - 12)
+        self.assertEqual(score(barcode=dna(votes=1, total=1)).score, 92 - 8)
         self.assertFalse(score(barcode=dna(its=False)).automatic(1))
         self.assertFalse(score(barcode=dna(conflicts=["Russula emetica"])).automatic(1))
         mixed = {"status": "mixed", "total": 4, "length": 600, "its": True, "others": [
@@ -103,6 +110,43 @@ class ScoreTests(unittest.TestCase):
 
     def test_a_coarser_name_would_be_a_disagreement(self):
         self.assertFalse(score(target=Target(1001, "Amanita muscaria", disagreement=True)).automatic(1))
+
+
+class LinkedTests(unittest.TestCase):
+    MO = Target(20, "Amanita muscaria")
+
+    def linked(self, *remarks, seen=GOOD, photos=(Photo(1, ()),), **extra):
+        there = Subject("mo", 55, "https://mushroomobserver.org/55", remarks=tuple(remarks), photos=photos, **extra)
+        return score(subject(VALIDATED, observed_on="2026-10-01"), linked=there, linked_target=self.MO, linked_vision=seen)
+
+    def test_a_linked_record_that_agrees_changes_nothing(self):
+        self.assertEqual(self.linked(observed_on="2026-10-02").score, 92)
+        self.assertTrue(self.linked().automatic(CUTOFF))
+
+    def test_the_less_certain_photos_count(self):
+        self.assertEqual(self.linked(seen=vision(("Amanita muscaria", 0.3))).score, 72)
+        self.assertEqual(self.linked(seen=vision(("Amanita muscaria", 1.0))).score, 92)
+
+    def test_another_fungus_or_no_photos_there(self):
+        self.assertFalse(self.linked(seen=vision(("Russula emetica", 0.9))).automatic(1))
+        self.assertFalse(self.linked(seen={}, photos=()).automatic(1))
+
+    def test_doubts_raised_there(self):
+        trouble = self.linked(Remark("ann", "", "This sequence is contaminated"))
+        self.assertEqual((trouble.score, trouble.linked_flagged), (92 - 45, frozenset({0})))
+        # Counted from this record's autovalidation, as the other has none.
+        renamed = self.linked(Remark("ann", "2026-03-01T00:00:00.000Z", name="Russula emetica"))
+        self.assertEqual(renamed.score, 92 - 35)
+        mine = self.linked(Remark("me", name="Amanita pantherina", is_mine=True))
+        self.assertFalse(mine.automatic(1))
+        self.assertFalse(self.linked(observed_on="2025-06-01").automatic(1))
+
+    def test_same_fungus(self):
+        other = vision(("Russula emetica", 0.9))
+        self.assertTrue(same_fungus("Amanita muscaria", GOOD, GOOD))
+        self.assertTrue(same_fungus("Amanita muscaria", other, other))  # the barcode is the odd one
+        self.assertFalse(same_fungus("Amanita muscaria", GOOD, other))
+        self.assertFalse(same_fungus("Amanita muscaria", GOOD, {}))
 
 
 class DiscussionTests(unittest.TestCase):
@@ -127,28 +171,28 @@ class DiscussionTests(unittest.TestCase):
         def with_id(when):
             return score(subject(VALIDATED, Remark("ann", when, name="Russula emetica", taxon_id=2001, ancestry=(47170, 2000))))
 
-        self.assertEqual(with_id("2026-01-01T00:00:00+00:00").score, 97)
-        self.assertEqual(with_id("2026-03-01T00:00:00+00:00").score, 97 - 35)
+        self.assertEqual(with_id("2026-01-01T00:00:00+00:00").score, 92)
+        self.assertEqual(with_id("2026-03-01T00:00:00+00:00").score, 92 - 35)
 
     def test_names_in_later_comments(self):
         def said(text):
             return score(subject(VALIDATED, Remark("ann", "2026-03-01T00:00:00+00:00", text))).score
 
-        self.assertEqual(said("Looks more like Amanita pantherina to me"), 97 - 35)
-        self.assertEqual(said("Nice Amanita muscaria! This looks great."), 97)
+        self.assertEqual(said("Looks more like Amanita pantherina to me"), 92 - 35)
+        self.assertEqual(said("Nice Amanita muscaria! This looks great."), 92)
 
     def test_a_coarser_later_id_is_no_objection(self):
         genus = Remark("ann", "2026-03-01T00:00:00+00:00", name="Amanita", taxon_id=1000, ancestry=(47170,))
-        self.assertEqual(score(subject(VALIDATED, genus)).score, 97)
+        self.assertEqual(score(subject(VALIDATED, genus)).score, 92)
 
     def test_mushroom_observer_counts_from_the_sequence_date(self):
         later = Remark("ann", "2026-03-01T00:00:00.000Z", name="Russula emetica", taxon_id=2001)
-        self.assertEqual(score(subject(later, sequenced_at="2026-02-01T00:00:00.000Z")).score, 97 - 35)
+        self.assertEqual(score(subject(later, sequenced_at="2026-02-01T00:00:00.000Z")).score, 92 - 35)
 
     def test_contested_and_renamed(self):
         self.assertFalse(score(subject(contested=True)).automatic(1))
-        self.assertEqual(score(subject(field_names=("Russula emetica",))).score, 97 - 25)
-        self.assertEqual(score(subject(field_names=("Amanita muscaria",))).score, 97)
+        self.assertEqual(score(subject(field_names=("Russula emetica",))).score, 92 - 25)
+        self.assertEqual(score(subject(field_names=("Amanita muscaria",))).score, 92)
 
     def test_autovalidation_comments(self):
         self.assertTrue(is_autovalidation(VALIDATED))

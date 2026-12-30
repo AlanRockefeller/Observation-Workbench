@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
 from observation_workbench.api.client import INatAPIError, V2Response, V2ResponseMetadata
+from observation_workbench.api.genbank import GenBankError
 from observation_workbench.reconciliation.mo_client import MOAPIError
 
 FUNGI = 47170
@@ -212,6 +213,27 @@ class FakeVision:
         if isinstance(answer, Exception):
             raise answer
         return answer
+
+
+class FakeGenBank:
+    def __init__(self, **records: str) -> None:
+        self.records, self.asked = records, []
+        self.down = False
+
+    def sequences(self, accessions, cancelled=lambda: False):
+        if self.down:
+            raise GenBankError("GenBank couldn't be read (503)")
+        self.asked.append(list(accessions))
+        return {a: self.records[a] for a in accessions if a in self.records}
+
+
+def link_to_mo(obs: dict, mo_id: int) -> dict:
+    obs["ofvs"].append({"name": "Mushroom Observer URL", "value": f"https://mushroomobserver.org/{mo_id}"})
+    return obs
+
+
+def link_to_inat(inat_id: int) -> list[dict]:
+    return [{"id": 1, "url": f"https://www.inaturalist.org/observations/{inat_id}"}]
 
 
 def mo_name(name_id: int, name: str, **extra) -> dict:

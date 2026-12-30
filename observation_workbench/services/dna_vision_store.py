@@ -31,9 +31,11 @@ ALREADY = "already_identified"
 NOT_ITS = "not_its"
 NO_PHOTOS = "no_photos"
 NEEDS_REVIEW = "needs_review"
+# Identified together with its record on the other site, whose list shows it.
+LINKED = "linked"
 
 POSTED = (IDENTIFIED, APPROVED, CORRECTED)
-STATUSES = (*POSTED, REMOVED, SKIPPED, ALREADY, NOT_ITS, NO_PHOTOS, NEEDS_REVIEW)
+STATUSES = (*POSTED, REMOVED, SKIPPED, ALREADY, NOT_ITS, NO_PHOTOS, NEEDS_REVIEW, LINKED)
 
 _TABLES = {SOURCE_INAT: "reviewed_inat", SOURCE_MO: "reviewed_mo"}
 _COLUMNS = (
@@ -77,8 +79,15 @@ CREATE TABLE IF NOT EXISTS vision_answers (
     asked_at REAL NOT NULL,
     PRIMARY KEY (source, observation_id)
 );
+CREATE TABLE IF NOT EXISTS genbank_sequences (
+    accession TEXT PRIMARY KEY,
+    bases TEXT NOT NULL,
+    checked_at REAL NOT NULL
+);
 """
 )
+# An accession can be public knowledge before NCBI releases the record.
+_RECHECK_MISSING_AFTER = 30 * 24 * 60 * 60
 
 
 @dataclass(frozen=True)
@@ -178,6 +187,14 @@ class DNAVisionStore:
                     (_account(account), int(observation_id), now, now, *values.values()),
                 )
 
+    def forget_linked(self, source: str, account: str, observation_id: int) -> None:
+        """Let a run on that site look at the observation after all."""
+        with self._transaction() as conn:
+            conn.execute(
+                f"DELETE FROM {_TABLES[source]} WHERE account=? AND observation_id=? AND status=?",
+                (_account(account), int(observation_id), LINKED),
+            )
+
     def get(self, source: str, account: str, observation_id: int) -> ReviewedRow | None:
         with self._transaction() as conn:
             row = conn.execute(
@@ -225,6 +242,32 @@ class DNAVisionStore:
             conn.execute(
                 "INSERT OR REPLACE INTO vision_answers VALUES (?, ?, ?, ?)",
                 (source, int(observation_id), json.dumps(answer, ensure_ascii=False), time.time()),
+            )
+
+
+    # -- GenBank ---------------------------------------------------------
+
+    def genbank_sequences(self, accessions: Iterable[str]) -> dict[str, str]:
+        """What is known: bases, or "" for one that NCBI recently didn't have."""
+        wanted = list(accessions)
+        known: dict[str, str] = {}
+        with self._transaction() as conn:
+            for start in range(0, len(wanted), 500):
+                chunk = wanted[start : start + 500]
+                rows = conn.execute(
+                    "SELECT accession, bases FROM genbank_sequences WHERE accession IN "
+                    f"({','.join('?' * len(chunk))}) AND (bases != '' OR checked_at > ?)",
+                    (*chunk, time.time() - _RECHECK_MISSING_AFTER),
+                )
+                known.update((str(r[0]), str(r[1])) for r in rows)
+        return known
+
+    def save_genbank_sequences(self, sequences: Mapping[str, str]) -> None:
+        now = time.time()
+        with self._transaction() as conn:
+            conn.executemany(
+                "INSERT OR REPLACE INTO genbank_sequences VALUES (?, ?, ?)",
+                [(accession, bases, now) for accession, bases in sequences.items()],
             )
 
 

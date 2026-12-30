@@ -91,7 +91,8 @@ class DNAVisionSetupDialog(QDialog):
             "validated sequences, and asks MycoMap Vision about the photos. When both "
             "give the same name and the score reaches your cutoff, <b>the "
             "identification is posted without asking</b> while you watch. Everything "
-            "else waits for your decision. You can correct or delete any of them."
+            "else waits for your decision. You can correct or delete any of them. A linked "
+            "record on the other site gets the same ID if Vision sees the same fungus there."
         )
         intro.setWordWrap(True)
         layout.addWidget(intro)
@@ -136,7 +137,7 @@ class DNAVisionSetupDialog(QDialog):
         inat.addWidget(self._url)
         layout.addWidget(self._inat_box)
 
-        self._mo_box = QGroupBox("Mushroom Observer account")
+        self._mo_box = QGroupBox()
         mo = QFormLayout(self._mo_box)
         self._mo_login = QLineEdit(settings.reconciliation_last_mo_login)
         mo.addRow("Username", self._mo_login)
@@ -153,6 +154,7 @@ class DNAVisionSetupDialog(QDialog):
         self._mo_observer = QLineEdit(str(state.get("mo_observer") or ""))
         self._mo_observer.setPlaceholderText("Everyone")
         mo.addRow("Only observations by", self._mo_observer)
+        self._mo_form = mo
         layout.addWidget(self._mo_box)
 
         self._status = QLabel()
@@ -187,7 +189,12 @@ class DNAVisionSetupDialog(QDialog):
     def _refresh(self) -> None:
         source = self._source()
         self._inat_box.setVisible(source == SOURCE_INAT)
-        self._mo_box.setVisible(source == SOURCE_MO)
+        self._mo_box.setTitle(
+            "Mushroom Observer account"
+            if source == SOURCE_MO
+            else "Mushroom Observer account, to identify linked records there too (optional)"
+        )
+        self._mo_form.setRowVisible(self._mo_observer, source == SOURCE_MO)
         account = self._login if source == SOURCE_INAT else self._mo_login.text().strip()
         lines = []
         if account:
@@ -198,6 +205,14 @@ class DNAVisionSetupDialog(QDialog):
                 f"Reviewed on {SOURCE_LABELS[source]} so far: {sum(counts.values()):,} "
                 f"({posted:,} identified). Waiting for you: {waiting:,}."
             )
+        if source == SOURCE_MO:
+            lines.append(
+                f"Linked iNaturalist observations are identified as {self._login}."
+                if self._login
+                else "Sign in to iNaturalist first to identify linked observations there too."
+            )
+        elif not self._mo_login.text().strip() or not self._mo_key.text().strip():
+            lines.append("Linked Mushroom Observer records will be left alone.")
         database = barcodes.status()
         lines.append(
             f"MycoMap’s barcodes: version {database['version']}"
@@ -220,6 +235,8 @@ class DNAVisionSetupDialog(QDialog):
             return ""
         if not self._login:
             return "Sign in to iNaturalist first."
+        if self._mo_key.text().strip() and not self._mo_login.text().strip():
+            return "Enter the Mushroom Observer username that the API key belongs to."
         try:
             self._params()
         except (ObservationURLParseError, ValueError) as exc:
@@ -254,7 +271,7 @@ class DNAVisionSetupDialog(QDialog):
         if not self._start.isEnabled():
             return
         if (
-            self._source() == SOURCE_MO
+            self._mo_key.text().strip()
             and self._mo_remember.isChecked()
             and self._mo_key.text().strip() != self._stored_key
             and not confirm_plaintext_key(self)
