@@ -28,6 +28,7 @@ from dna_vision_fakes import (
     link_to_mo,
     mo_name,
     mo_observation,
+    now,
     observation,
     vision,
 )
@@ -187,6 +188,36 @@ class INatWindowTests(WindowCase):
         window._apply(window.entries[1], WRONG)
         self.until(lambda: self.settled(window))
         self.assertEqual(self.inat.mine(1), [("Amanita pantherina", True)])  # no trace of the first
+
+    def test_an_id_confirmed_a_day_later_is_not_deleted(self):
+        window = self.start({1: GOOD}, observation(1, its(1)))
+        self.inat.lose_answers = True
+        with mock.patch.object(ui.DNAVisionWindow, "_check_later"):
+            self.until(lambda: self.inat.writes and not self.manager._running)
+            self.app.processEvents()
+        window.close()
+        self.inat.lose_answers = False
+        action = window.entries[1].action_id
+        yesterday = time.time() - 25 * 3600
+        self.inat.observations[1]["identifications"][-1]["created_at"] = now(-25 * 3600)
+        conn = self.db._conn()
+        conn.execute("UPDATE identify_actions SET attempt_started_at=? WHERE local_action_id=?", (yesterday, action))
+        self.manager.verify_again(action)
+        self.until(lambda: self.manager.actions_for_observation(1)[0]["state"] == "confirmed")
+        again = self.build("inat", INatSite(self.inat, LOGIN, lambda: "jwt"), self.seen)
+        self.assertAlmostEqual(again.entries[1].posted_at, yesterday, delta=1)
+
+    def test_retrying_an_unconfirmed_replacement_keeps_the_older_id(self):
+        window = self.start({1: GOOD}, observation(1, its(1)))
+        self.until(lambda: self.settled(window))
+        entry = window.entries[1]
+        entry.posted_at -= 25 * 3600
+        with mock.patch.object(window, "_dispatch"):
+            window._apply(entry, WRONG)
+            entry.busy = ""  # as after the last check that couldn't confirm it
+            entry.retry_post()
+        self.assertEqual(entry.previous["name"], "Amanita muscaria")
+        self.assertTrue(entry.previous["posted_at"])
 
     def test_an_id_over_a_day_old_is_superseded(self):
         window = self.start({1: GOOD}, observation(1, its(1)))
@@ -912,6 +943,26 @@ class LinkedWindowTests(WindowCase):
                 for table in ("reviewed_inat", "reviewed_mo"):
                     self.store._conn.execute(f"DELETE FROM {table}")
                 self.store._conn.commit()
+
+    def test_the_copy_gets_the_last_of_several_names(self):
+        names = [*self.NAMES, mo_name(22, "Russula emetica")]
+        window = self.start("inat", names=names)
+        self.until(lambda: self.settled(window))
+        entry, removal, lookup = window.entries[500], threading.Event(), threading.Event()
+        self.addCleanup(removal.set)
+        self.addCleanup(lookup.set)
+        load, remove = window.engine.other.load_linked, window.namer.remove
+        window.namer.remove = lambda *a, **k: removal.wait(10) and remove(*a, **k)
+        window._sync_linked(entry, "Amanita pantherina")
+        self.until(lambda: entry.mirror.busy and not entry.mirror.looking_up)
+        window.engine.other.load_linked = lambda *a: lookup.wait(10) and load(*a)
+        window._sync_linked(entry, "Russula emetica")
+        window._sync_linked(entry, "Amanita pantherina")
+        lookup.set()
+        self.until(lambda: not entry.mirror.looking_up)
+        removal.set()
+        self.until(lambda: self.settled(window))
+        self.assertEqual(self.mo_names(), ["Amanita pantherina"])
 
     def test_the_run_waits_for_the_correction_of_the_copy(self):
         self.correct_during_a_run(paused_by_user=False)

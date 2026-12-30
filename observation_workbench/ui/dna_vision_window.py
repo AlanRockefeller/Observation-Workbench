@@ -598,7 +598,7 @@ class DNAVisionWindow(QMainWindow):
         state = action.get("state")
         entry.previous = ref.get("previous")
         if state == "confirmed":
-            entry.posted_at = float(action.get("confirmed_at") or action.get("updated_at") or 0)
+            entry.posted_at = _sent_at(action)
             entry.previous, entry.write_ref = None, {"action_id": entry.action_id}
             self._save(entry, posted_at=entry.posted_at, write_ref=entry.write_ref)
         elif state in {"cancelled", "failed_terminal", None} and entry.previous:
@@ -1127,17 +1127,17 @@ class DNAVisionWindow(QMainWindow):
         """Send one identification. ``plain`` skips the disagreement check, which
         would compare a correction with the ID it replaces. ``replaces_old`` means
         that the earlier ID is still there and stands if this one fails."""
-        entry.previous = (
-            {
+        if not replaces_old:
+            entry.previous = None
+        elif entry.posted_at is not None or not entry.previous:
+            # Trying an unconfirmed replacement again keeps the ID from before it.
+            entry.previous = {
                 "status": entry.status,
                 "name": entry.name,
                 "taxon_id": entry.taxon_id,
                 "write_ref": entry.write_ref or {},
                 "posted_at": entry.posted_at,
             }
-            if replaces_old
-            else None
-        )
         # The site's copy of the observation is only good until the first write.
         subject = self._subject_of(entry)
         snapshot = subject.snapshot if subject and not entry.written else None
@@ -1299,7 +1299,7 @@ class DNAVisionWindow(QMainWindow):
         state = str(action.get("state") or "")
         if state == "confirmed":
             if entry.is_posted and entry.posted_at is None:
-                self._posted(entry, float(action.get("confirmed_at") or time.time()))
+                self._posted(entry, _sent_at(action))
         elif state in {"submitted_unverified", "ambiguous"}:
             self._check_later(entry, entry.action_id, state)
         elif state == "cancelled" and entry.busy:
@@ -1643,7 +1643,8 @@ class DNAVisionWindow(QMainWindow):
             return
         if live and not self._in_doubt(mirror):
             coming = mirror.goal or mirror.name
-            if mirror.busy and mirror.then is not None:  # on its way out, or changing
+            if mirror.busy and mirror.then is not None and not mirror.looking_up:
+                # On its way out, or changing. A lookup's name is newer than that.
                 coming = mirror.then[0].name if mirror.then[0] else ""
             if coming and same_name(coming, name):
                 return
@@ -2360,6 +2361,17 @@ class DNAVisionWindow(QMainWindow):
         for entry in tuple(self.unsent):  # dropped with the pool's queue
             self._save(entry, status=status.NEEDS_REVIEW, write_ref=self._pending(entry))
         super().closeEvent(event)
+
+
+def _sent_at(action: dict[str, Any]) -> float:
+    """When the ID was posted. It can be confirmed much later, and its age decides
+    whether it may still be deleted."""
+    return float(
+        action.get("attempt_started_at")
+        or action.get("confirmed_at")
+        or action.get("updated_at")
+        or time.time()
+    )
 
 
 def _why_refused(action: dict[str, Any]) -> str:
