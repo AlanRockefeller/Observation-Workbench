@@ -1143,6 +1143,7 @@ class DNAVisionWindow(QMainWindow):
                     only_if_new=outcome == status.IDENTIFIED,
                     snapshot=snapshot,
                     earlier=entry.write_ref.get("pending"),
+                    sending=partial(self._sending, entry),
                 ),
             )
         self._place(entry)
@@ -1341,19 +1342,23 @@ class DNAVisionWindow(QMainWindow):
         unsent = self.unsent
         unsent.add(entry)
 
+        before = entry.write_ref or {}
+
         def work() -> tuple[dict[str, Any], float]:
             unsent.discard(entry)
             try:
                 ref = write()
                 # A name found to have gone through earlier keeps its own time.
                 when = float(ref.get("at") or time.time())
+            except MOWriteUncertain:
+                raise  # what was saved before sending stands
             except ReconciliationCancelled:
-                self._save(entry, status=status.NEEDS_REVIEW, write_ref=self._pending(entry))
+                entry.write_ref = before  # it was never sent
+                self._save(entry, status=status.NEEDS_REVIEW, write_ref=before)
                 raise
-            except MOWriteUncertain as exc:
-                if exc.pending:
-                    entry.write_ref = {"pending": exc.pending}
-                    self._save(entry, write_ref=entry.write_ref)
+            except Exception:
+                entry.write_ref = before  # plainly refused
+                self._save(entry, write_ref=before)
                 raise
             # Saved here so that closing the window can't lose track of the ID.
             self._save(entry, write_ref=ref, posted_at=when)
@@ -1364,6 +1369,11 @@ class DNAVisionWindow(QMainWindow):
             self._posted(entry, result[1])
 
         self._run(self.writes, work, done, partial(self._mo_failed, entry))
+
+    def _sending(self, entry: _Entry, pending: dict[str, Any]) -> None:
+        """Called by the worker right before a name goes out."""
+        entry.write_ref = {"pending": pending}
+        self._save(entry, write_ref=entry.write_ref)
 
     def _mo_failed(self, entry: _Entry, exc: Exception) -> None:
         if isinstance(exc, MOWriteUncertain):

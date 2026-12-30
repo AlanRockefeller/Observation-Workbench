@@ -587,6 +587,37 @@ class MOWindowTests(WindowCase):
         self.mo.create_naming = create
         return window
 
+    def test_a_crash_while_a_name_is_being_sent_can_still_be_undone(self):
+        window, create, crashed = self.start(), self.mo.create_naming, []
+
+        def crash(*args, **kwargs):
+            create(*args, **kwargs)
+            crashed.append(self.store.get("mo", LOGIN, 1))  # all that would be left
+            window.closed = True
+            raise MOAPIError("namings", 500, "gone")
+
+        self.mo.create_naming = crash
+        self.until(lambda: crashed and not window.writes.activeThreadCount())
+        self.mo.create_naming = create
+        self.store.save("mo", LOGIN, 1, status=crashed[0].status, write_ref=crashed[0].write_ref, posted_at=None)
+        again = self.start()
+        self.assertEqual(again.entries[1].status, status.NEEDS_REVIEW)
+        self.until(lambda: self.settled(again))
+        again._item_clicked(again.items[1])
+        self.until(lambda: again.current is again.entries[1])
+        again._approve()
+        self.until(lambda: self.settled(again))
+        self.assertEqual(self.names(), ["Amanita muscaria"])
+        again._replace(again.entries[1], None)
+        self.until(lambda: self.settled(again))
+        self.assertEqual(self.names(), [])
+
+    def test_a_refused_name_leaves_nothing_to_settle(self):
+        window = self.start()
+        self.mo.refuse = MOAPIError("namings", 422, "no")
+        self.until(lambda: window.problems)
+        self.assertEqual(self.store.get("mo", LOGIN, 1).write_ref, {})
+
     def test_an_unconfirmed_name_goes_back_for_review(self):
         window = self.unconfirmed()
         window._leave()

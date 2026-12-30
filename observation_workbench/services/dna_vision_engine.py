@@ -1219,12 +1219,15 @@ class MONamer:
         only_if_new: bool = False,
         snapshot: Mapping[str, Any] | None = None,
         earlier: Mapping[str, Any] | None = None,
+        sending: Callable[[dict[str, Any]], None] = lambda _pending: None,
     ) -> dict[str, Any]:
         """Vote for a name, proposing it first if nobody has.
 
         ``only_if_new`` refuses when this account named the observation already.
         ``snapshot`` is the observation as read a short while ago, before any write.
         ``earlier`` is the ``pending`` of an attempt that couldn't be confirmed.
+        ``sending`` gets this attempt's ``pending`` just before it is sent, to be saved
+        in case the program ends before the answer arrives.
         """
         state = snapshot or self._state(obs_id, cancelled)
         naming = self._naming(state, name_id=name_id)
@@ -1246,6 +1249,8 @@ class MONamer:
             return {"naming_id": naming_id, **undo, "unchanged": True}
         if only_if_new and (others := self._my_other_names(state, name_id)):
             raise MOAlreadyNamed(f"You already named this {others[0]}")
+        pending = {"name_id": name_id, "at": time.time(), **undo}  # an earlier "at" stands
+        sending(pending)
         try:
             if naming_id:
                 answer = self._client.vote_on_naming(self._key, naming_id, MO_VOTE, cancelled)
@@ -1265,7 +1270,7 @@ class MONamer:
         if not self._landed(after or {}, landed, proposed=not naming_id):
             raise MOWriteUncertain(
                 f"Couldn't confirm the name on Mushroom Observer #{obs_id}. Check it there before trying again.",
-                {"name_id": name_id, "at": time.time(), **undo},  # an earlier "at" stands
+                pending,
             )
         return {"naming_id": _int(landed.get("id")), **undo}
 
