@@ -186,6 +186,68 @@ class INatWindowTests(WindowCase):
         self.until(lambda: self.settled(window))
         self.assertEqual(self.inat.mine(1), [("Amanita muscaria", False), ("Amanita pantherina", True)])
 
+    def test_the_older_id_is_not_forgotten_when_its_replacement_fails_later(self):
+        for reopened_first in (False, True):
+            with self.subTest(reopened_first=reopened_first):
+                window = self.start({1: GOOD}, observation(1, its(1)))
+                self.until(lambda: self.settled(window))
+                entry, self.inat.gate = window.entries[1], threading.Event()
+                self.addCleanup(self.inat.gate.set)
+                entry.posted_at -= 25 * 3600
+                before = self.store.get("inat", LOGIN, 1)
+                self.inat.refuse_posts = True
+                window._apply(entry, WRONG)
+                undecided = entry.action_id
+                window.close()
+                site = INatSite(self.inat, LOGIN, lambda: "jwt")
+                again = self.build("inat", site, self.seen) if reopened_first else None
+                self.inat.gate.set()
+                self.until(lambda: next(  # noqa: B023
+                    a["state"] for a in self.manager.actions_for_observation(1) if a["local_action_id"] == undecided  # noqa: B023
+                ) == "failed_terminal")
+                again = again or self.build("inat", site, self.seen)
+                self.app.processEvents()
+                row, now_ = self.store.get("inat", LOGIN, 1), again.entries[1]
+                self.assertEqual((row.name, row.write_ref), (before.name, before.write_ref))
+                self.assertEqual((now_.name, now_.status), ("Amanita muscaria", status.IDENTIFIED))
+                self.assertIn("still Amanita muscaria", now_.note)
+                again.close()
+                self.store._conn.execute("DELETE FROM reviewed_inat")
+                self.store._conn.commit()
+
+    def leftover_post(self):
+        """The window closed, and then the ID turned out not to have been applied."""
+        with mock.patch.object(ui.DNAVisionWindow, "_dispatch"):
+            window = self.start({1: GOOD}, observation(1, its(1)))
+            self.until(lambda: 1 in window.entries and window.entries[1].action_id)
+            action = window.entries[1].action_id
+            window.close()
+        self.db.transition_identify_action(action, ("queued",), "submitting")
+        self.db.transition_identify_action(action, ("submitting",), "failed_retryable")
+        again = self.build("inat", INatSite(self.inat, LOGIN, lambda: "jwt"), self.seen)
+        self.until(lambda: self.settled(again))
+        again._item_clicked(again.items[1])
+        self.until(lambda: again.current is again.entries[1])
+        return again
+
+    def test_a_leftover_post_can_be_sent_again(self):
+        for target in (Target(MUSCARIA["id"], MUSCARIA["name"]), WRONG):
+            with self.subTest(target.name):
+                window = self.leftover_post()
+                window._apply(window.entries[1], target)
+                self.until(lambda: self.settled(window))
+                self.assertEqual(self.inat.mine(1), [(target.name, True)])
+                states = [a["state"] for a in self.manager.actions_for_observation(1)]
+                self.assertNotIn("failed_retryable", states)  # or it could be sent later
+                window.close()
+                self.store._conn.execute("DELETE FROM reviewed_inat")
+                self.store._conn.commit()
+
+    def test_a_leftover_post_can_be_dropped(self):
+        window = self.leftover_post()
+        window._replace(window.entries[1], None)
+        self.assertEqual((window.entries[1].status, self.inat.writes), (status.NEEDS_REVIEW, []))
+
     def test_a_refused_deletion_still_posts_the_right_name(self):
         window = self.start({1: GOOD}, observation(1, its(1)))
         self.until(lambda: self.settled(window))

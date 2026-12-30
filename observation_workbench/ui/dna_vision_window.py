@@ -596,14 +596,27 @@ class DNAVisionWindow(QMainWindow):
             return
         action = self._journal(entry.obs_id, entry.action_id) or {}
         state = action.get("state")
+        entry.previous = ref.get("previous")
         if state == "confirmed":
             entry.posted_at = float(action.get("confirmed_at") or action.get("updated_at") or 0)
-            self._save(entry, posted_at=entry.posted_at)
+            entry.previous, entry.write_ref = None, {"action_id": entry.action_id}
+            self._save(entry, posted_at=entry.posted_at, write_ref=entry.write_ref)
+        elif state in {"cancelled", "failed_terminal", None} and entry.previous:
+            self._restore_previous(entry)
+            entry.note = f"still {entry.name}: the new name wasn’t posted last time"
         elif state in {"cancelled", "failed_terminal", None}:
             entry.status, entry.note = status.NEEDS_REVIEW, "it wasn’t posted last time"
             self._save(entry, status=entry.status, write_ref={})
         else:
             entry.note = "not confirmed yet; see Pending actions"
+
+    def _restore_previous(self, entry: _Entry) -> None:
+        """The replacement failed, so the older ID still stands."""
+        old, entry.previous = entry.previous or {}, None
+        for key, value in old.items():
+            setattr(entry, key, value)
+        entry.action_id = int((entry.write_ref or {}).get("action_id") or 0)
+        self._save(entry, **old)
 
     def _gone(self, entry: _Entry, note: str = "") -> None:
         """The ID was taken back, and nothing takes its place now."""
@@ -627,8 +640,8 @@ class DNAVisionWindow(QMainWindow):
         is a real request."""
         if entry.busy:
             return False
-        if entry.on_inat:
-            return bool(entry.undo_id)  # a deletion left over from an earlier session
+        if entry.on_inat:  # left over from an earlier session
+            return bool(entry.undo_id) or entry.posted_at is None
         return bool((entry.write_ref or {}).get("removing")) or entry.posted_at is None
 
     def _unconfirmed(self, entry: _Entry) -> None:
@@ -1200,6 +1213,8 @@ class DNAVisionWindow(QMainWindow):
             return
         entry.action_id = result.action_id
         entry.write_ref = {"action_id": entry.action_id}
+        if entry.previous:  # the next session may have to go back to it
+            entry.write_ref["previous"] = entry.previous
         self._save(entry, status=entry.status, name=entry.name, taxon_id=entry.taxon_id,
                    write_ref=entry.write_ref, posted_at=None)
         self._dispatch(entry, entry.action_id)
@@ -1231,6 +1246,7 @@ class DNAVisionWindow(QMainWindow):
 
     def _posted(self, entry: _Entry, when: float) -> None:
         entry.busy, entry.posted_at, entry.checks, entry.previous = "", when, 0, None
+        (entry.write_ref or {}).pop("previous", None)
         self._save(entry, status=entry.status, posted_at=when, write_ref=entry.write_ref or {})
         then, entry.then = entry.then, None
         if then is not None:
@@ -1258,15 +1274,11 @@ class DNAVisionWindow(QMainWindow):
             self.auto_done = max(0, self.auto_done - 1)
         entry.automatic = False
         entry.busy, entry.note, entry.then, entry.goal = "", why, None, ""
-        old, entry.previous = entry.previous, None
-        if old is not None:
-            entry.note = f"still {old['name']}: {why}"
+        if entry.previous:
+            entry.note = f"still {entry.previous['name']}: {why}"
         else:
-            old = {"status": outcome, "write_ref": self._pending(entry), "posted_at": None}
-        for key, value in old.items():
-            setattr(entry, key, value)
-        entry.action_id = int((entry.write_ref or {}).get("action_id") or 0)
-        self._save(entry, **old)
+            entry.previous = {"status": outcome, "write_ref": self._pending(entry), "posted_at": None}
+        self._restore_previous(entry)
         self._place(entry)
         self._redraw(entry)
         self.statusBar().showMessage(f"{entry.where} wasn’t identified: {why}", 20000)
@@ -1297,11 +1309,21 @@ class DNAVisionWindow(QMainWindow):
             else:
                 self._not_posted(entry, SKIP_REASON_TEXT.get(reason, "it was cancelled"))
         elif state in {"failed_retryable", "failed_terminal"} and entry.busy:
-            entry.busy = ""  # or cancelling would report back as another failure
-            self.manager.cancel_unposted(entry.action_id)
+            self._cancel_unposted(entry)
             self._post_failed(entry, _why_refused(action))
+        elif state in {"cancelled", "failed_terminal"} and entry.is_posted and entry.posted_at is None:
+            # Sent by an earlier session, whose window is gone.
+            self._not_posted(entry, "it wasn’t posted")
         elif state == "tracking_cancelled" and entry.busy:
             self._stop_tracking(entry, "never confirmed, and no longer being checked")
+
+    def _cancel_unposted(self, entry: _Entry) -> bool:
+        """Drop an ID that is known not to have been sent, without hearing back about it."""
+        action_id, entry.action_id = entry.action_id, 0
+        if action_id and self.manager.cancel_unposted(action_id):
+            return True
+        entry.action_id = action_id
+        return False
 
     def _stop_tracking(self, entry: _Entry, note: str) -> None:
         """The user gave up on it under Pending actions. It may have gone through."""
@@ -1430,11 +1452,24 @@ class DNAVisionWindow(QMainWindow):
         uuid = str(action.get("write_response_uuid") or "")
         recent = time.time() - float(entry.posted_at or 0) < DELETE_WITHIN_SECONDS
         if action.get("state") != "confirmed" or not uuid:
+            dropped = self._cancel_unposted(entry)
             if target is None:
+                if dropped:
+                    self._not_posted(entry, "it was cancelled before it was sent")
+                    return
                 self._tell("This ID can’t be deleted from here because it was never confirmed. "
                            "Open the observation to delete it there.")
-            else:
-                self._post(entry, target, status.CORRECTED, plain=True)
+                return
+            if dropped and entry.previous:
+                self._restore_previous(entry)
+                if target.taxon_id == entry.taxon_id:
+                    entry.note = ""
+                    self._place(entry)
+                    self._redraw(entry)
+                    return
+                self._post(entry, target, status.CORRECTED, plain=True, replaces_old=True)
+                return
+            self._post(entry, target, status.CORRECTED, plain=True)
             return
         if not recent and target is not None:
             # A new ID makes the old one “withdrawn”, as on the website.
