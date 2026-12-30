@@ -1192,18 +1192,20 @@ class MONamer:
 
     def _settle_earlier(
         self, obs_id: int, state: Mapping[str, Any], earlier: Mapping[str, Any], cancelled: Cancelled
-    ) -> None:
-        """Take back an unconfirmed name before another one is given."""
+    ) -> str:
+        """Take back an unconfirmed name before another one is given. Returns what
+        :meth:`remove` has to say about it."""
         naming = self._naming(state, name_id=_int(earlier.get("name_id")))
         if not naming:
-            return
+            return ""
         ref = {
             "naming_id": _int(naming.get("id")),
             "created": bool(earlier.get("created")) and self._is_mine(naming),
             "previous_vote": earlier.get("previous_vote"),
+            "hidden_votes": earlier.get("hidden_votes"),
         }
         recent = time.time() - _float(earlier.get("at")) < DELETE_WITHIN_SECONDS
-        self.remove(obs_id, ref, recent=recent, cancelled=cancelled)
+        return self.remove(obs_id, ref, recent=recent, cancelled=cancelled)
 
     def _my_other_names(self, state: Mapping[str, Any], name_id: int) -> list[str]:
         subject = subject_from_mo(state, self._user_id)
@@ -1235,10 +1237,11 @@ class MONamer:
         before = self._my_vote(state, naming_id) if naming_id else 0.0
         # What undoing it has to bring back.
         undo: dict[str, Any] = {"created": not naming_id, "previous_vote": before}
-        if naming_id and not before and self._anonymous_vote(state, naming_id) > 0:
+        if naming_id and not before and self._anonymous_vote(state, naming_id) > -math.inf:
             undo["hidden_votes"] = True  # one of them may be ours
         if earlier and _int(earlier.get("name_id")) != name_id:
-            self._settle_earlier(obs_id, state, earlier, cancelled)
+            if left := self._settle_earlier(obs_id, state, earlier, cancelled):
+                undo["left"] = left  # for the user to know
         elif earlier:
             # What is there now may be that attempt's own doing.
             undo = {
@@ -1248,6 +1251,8 @@ class MONamer:
                 # When it was made, which decides whether it may still be deleted.
                 "at": _float(earlier.get("at")) if naming_id else time.time(),
             }
+            if earlier.get("left"):
+                undo["left"] = earlier["left"]
         if naming_id and before >= MO_VOTE:
             return {"naming_id": naming_id, **undo, "unchanged": True}
         if only_if_new and (others := self._my_other_names(state, name_id)):

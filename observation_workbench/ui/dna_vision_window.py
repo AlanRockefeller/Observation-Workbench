@@ -977,6 +977,8 @@ class DNAVisionWindow(QMainWindow):
         )
         self.activity.setText("Identifying…")
         self._refresh_buttons()
+        if self.posting is None and self.current and self.current.under_way:
+            self.posting = self.current  # see a change through before the next one
         self._advance()
         self._posting_settled()
 
@@ -993,9 +995,6 @@ class DNAVisionWindow(QMainWindow):
             return
         if self.automatic:
             if self.resume_after_change:
-                entry = self.current
-                if self.posting is None and entry and entry.under_way:
-                    self.posting = entry  # see the change through before the next one
                 self._resume()
             return
         waiting = self._waiting()
@@ -1358,10 +1357,11 @@ class DNAVisionWindow(QMainWindow):
 
         before = entry.write_ref or {}
 
-        def work() -> tuple[dict[str, Any], float]:
+        def work() -> tuple[dict[str, Any], float, str]:
             unsent.discard(entry)
             try:
-                ref = write()
+                ref = dict(write())
+                left = str(ref.pop("left", ""))
                 # A name found to have gone through earlier keeps its own time.
                 when = float(ref.get("at") or time.time())
             except MOWriteUncertain:
@@ -1376,11 +1376,12 @@ class DNAVisionWindow(QMainWindow):
                 raise
             # Saved here so that closing the window can't lose track of the ID.
             self._save(entry, write_ref=ref, posted_at=when)
-            return ref, when
+            return ref, when, left
 
-        def done(result: tuple[dict[str, Any], float]) -> None:
-            entry.write_ref = result[0]
-            self._posted(entry, result[1])
+        def done(result: tuple[dict[str, Any], float, str]) -> None:
+            entry.write_ref, when, left = result
+            entry.note = left or entry.note
+            self._posted(entry, when)
 
         self._run(self.writes, work, done, partial(self._mo_failed, entry))
 

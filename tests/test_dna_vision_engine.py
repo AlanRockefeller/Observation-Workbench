@@ -367,6 +367,13 @@ class MONamerTests(unittest.TestCase):
         self.someone_elses_name((2.0, None))
         ref = self.apply()
         self.assertIn("anonymously", self.namer.remove(1, ref, recent=True, cancelled=running))
+        self.someone_elses_name((-1.0, None))
+        self.assertIn("anonymously", self.namer.remove(1, self.apply(), recent=True, cancelled=running))
+        # Also when another name takes its place.
+        self.mo.name_records.append(mo_name(21, "Amanita pantherina"))
+        self.someone_elses_name((2.0, None))
+        ref = self.namer.apply(1, 21, running, reason="DNA", earlier=self.unconfirmed())
+        self.assertIn("anonymously", ref["left"])
         # With nothing hidden there is nothing to say.
         self.someone_elses_name((2.0, {"id": 99}))
         self.assertEqual(self.namer.remove(1, self.apply(), recent=True, cancelled=running), "")

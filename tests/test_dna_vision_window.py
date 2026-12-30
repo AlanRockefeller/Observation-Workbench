@@ -637,6 +637,14 @@ class MOWindowTests(WindowCase):
         self.assertEqual((len(self.mo.writes), again.entries[1].status), (1, status.APPROVED))
         self.assertTrue(again.entries[1].write_ref["created"])
 
+    def test_what_is_left_of_an_unconfirmed_name_is_shown(self):
+        window = self.unconfirmed()
+        self.mo.locked.add(self.mo.observations_by_id[1]["namings"][0]["id"])
+        window._apply(window.entries[1], Target(21, "Amanita pantherina"))
+        self.until(lambda: self.settled(window))
+        self.assertIn("kept the old name", window.entries[1].note)
+        self.assertNotIn("left", self.store.get("mo", LOGIN, 1).write_ref)
+
     def test_another_name_settles_an_unconfirmed_one(self):
         window = self.unconfirmed()
         window._apply(window.entries[1], Target(21, "Amanita pantherina"))
@@ -799,6 +807,12 @@ class LinkedWindowTests(WindowCase):
         self.assertEqual(self.mo_names(), ["Amanita muscaria"])
 
     def test_the_run_waits_for_the_correction_of_the_copy(self):
+        self.correct_during_a_run(paused_by_user=False)
+
+    def test_it_waits_too_when_the_user_had_paused(self):
+        self.correct_during_a_run(paused_by_user=True)
+
+    def correct_during_a_run(self, paused_by_user):
         window = self.start("inat")
         self.until(lambda: self.settled(window))
         entry, gate = window.entries[500], threading.Event()
@@ -807,9 +821,11 @@ class LinkedWindowTests(WindowCase):
         window.engine.other.load_linked = lambda *a: gate.wait(10) and load(*a)
         window._show(entry)
         window._toggle_run()
-        window._look_away()
+        window._toggle_run() if paused_by_user else window._look_away()
         with mock.patch.object(window, "_advance") as advance:
             window._apply(entry, WRONG)
+            if paused_by_user:
+                window._toggle_run()
             self.until(lambda: not entry.busy and self.inat.mine(500) == [("Amanita pantherina", True)])
             for _ in range(20):
                 self.app.processEvents()
