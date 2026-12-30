@@ -1,20 +1,24 @@
 """DNA + Vision ID: identify barcoded observations while the user watches.
 
-The window never waits for the user. As soon as an observation is ready it is shown
-and, if the barcode and Vision agree well enough, identified; the time to look at it is
-the time the next one takes to prepare. Pressing a key or clicking an earlier entry
-pauses the run, so nothing is posted unseen.
+Workers prepare observations ahead of time, also while the run is paused or the user is
+reviewing, but they never post. Only the observation on screen is identified, on both
+sites at once when it has a linked record, and the next one appears when that is
+confirmed: posting takes a second or two, which is the time to look at it. Pressing a key
+or clicking an earlier entry pauses the run. An ID that can't be posted stops it until the
+user decides what to do.
 """
 
 from __future__ import annotations
 
 import html
+import json
 import logging
 import math
 import struct
 import threading
 import time
 import wave
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
@@ -67,6 +71,7 @@ from observation_workbench.services.dna_vision_engine import (
     EngineStopped,
     INatSite,
     MONamer,
+    MOAlreadyNamed,
     MOSite,
     MOWriteUncertain,
     Prepared,
@@ -95,12 +100,18 @@ from observation_workbench.ui.visual_bulk_thumbnails import retire_pool
 log = logging.getLogger(__name__)
 
 SESSION_KEY = "dna-vision"
+_WORKERS = 3  # observations being prepared at once
+_AHEAD = 10  # observations ready to post before the workers rest
+# Prepared while nobody is running anything; keeps an idle window from using up Vision.
+_IDLE_AHEAD = 20
 # A Vision request can take minutes and the first download longer; neither may hold up
 # quitting the app. An unfinished download is discarded and starts over.
-_ENGINE_POOL = _DaemonTaskPool("dna-vision", max_workers=3)
+_ENGINE_POOL = _DaemonTaskPool("dna-vision", max_workers=_WORKERS + 1)
 DELETE_WITHIN_SECONDS = 24 * 60 * 60
-_VERIFY_DELAY_MS = 5000
-_MAX_VERIFICATIONS = 4
+_VERIFY_DELAY_MS = 2000
+_MAX_VERIFICATIONS = 8
+_STALE_SECONDS = 30 * 60  # a prepared one this old is judged again
+_SNAPSHOT_SECONDS = 10 * 60
 _HISTORY_LIMIT = 300
 _REVIEW_LIMIT = 5000
 # A key or click this soon after the window moved on was meant for the one before.
@@ -191,6 +202,13 @@ class _Entry:
     parent: _Entry | None = None
     mirror: _Entry | None = None
     ticket: int = 0  # the latest name lookup for a linked record
+    goal: str = ""  # the name a linked record is meant to have
+    written: bool = False  # something was sent, so the record as read is out of date
+    # Why the last write failed, and how to have another go.
+    error: str = ""
+    retry: Callable[[], None] | None = None
+    loading: bool = False
+    retry_post: Callable[[], None] | None = None
 
     @property
     def is_posted(self) -> bool:
@@ -251,13 +269,20 @@ class DNAVisionWindow(QMainWindow):
         self.mirrors: dict[int, _Entry] = {}  # linked records, by their own number
         self.items: dict[int, QListWidgetItem] = {}
         self.current: _Entry | None = None
-        self.held: Prepared | None = None  # ready, but the user is looking at something
+        self.ready: deque[Prepared] = deque()  # prepared and good enough to post
+        self.posting: _Entry | None = None  # on screen, its IDs under way
+        self.problems: list[_Entry] = []  # failed posts that the user must settle
+        self.exhausted = False
+        self.blocked = ""  # why the workers can't go on
+        self.look_ahead = config.auto_count > 0
+        self.idle_budget = _IDLE_AHEAD
+        self.idle = False  # everything is reviewed; show whatever comes next
         self.automatic = config.auto_count > 0
         self.paused = False
         self.resume_after_change = False
         self.auto_done = 0
         self.auto_goal = config.auto_count
-        self.working = False
+        self.working = 0  # observations being prepared
         self.opening = 0
         self.passed = 0
         self.failed = 0
@@ -272,7 +297,7 @@ class DNAVisionWindow(QMainWindow):
         self.pool = _ENGINE_POOL  # the engine and barcode updates
         # Unparented and retired on close, so closing never waits for the network.
         self.reads = QThreadPool()  # reopening entries, looking up names
-        self.reads.setMaxThreadCount(1)
+        self.reads.setMaxThreadCount(3)
         self.photos = QThreadPool()
         self.photos.setMaxThreadCount(4)
         self.writes = QThreadPool()  # Mushroom Observer only; one write at a time
@@ -362,6 +387,21 @@ class DNAVisionWindow(QMainWindow):
         self.title.setTextFormat(Qt.TextFormat.RichText)
         self.title.setWordWrap(True)
         head.addWidget(self.title, 1)
+        self.alert_box = QWidget()
+        self.alert_box.setObjectName("dnaVisionAlert")
+        self.alert_box.setStyleSheet(
+            "QWidget#dnaVisionAlert { background: #7f1d1d; border-radius: 4px; }"
+            "QWidget#dnaVisionAlert QLabel { color: white; font-weight: bold; }"
+        )
+        alert = QHBoxLayout(self.alert_box)
+        self.alert_text = QLabel()
+        self.alert_text.setTextFormat(Qt.TextFormat.PlainText)
+        self.alert_text.setWordWrap(True)
+        alert.addWidget(self.alert_text, 1)
+        alert.addWidget(self._button("Try again (R)", self._try_again))
+        alert.addWidget(self._button("Leave it (Esc)", self._leave))
+        self.alert_box.hide()
+        column.addWidget(self.alert_box)
         self.panel = IdentifyPhotoPanel()
         self.panel.retry_requested.connect(self._retry_photo)
         column.addWidget(self.panel, 1)
@@ -417,6 +457,8 @@ class DNAVisionWindow(QMainWindow):
             (Qt.Key.Key_Delete, self._delete),
             (Qt.Key.Key_O, self._open),
             (Qt.Key.Key_L, self._identify_linked),
+            (Qt.Key.Key_R, self._try_again),
+            (Qt.Key.Key_Escape, self._leave),
             (Qt.Key.Key_Left, lambda: self._show_photo(self.photo_index - 1)),
             (Qt.Key.Key_Right, lambda: self._show_photo(self.photo_index + 1)),
         ):
@@ -430,9 +472,8 @@ class DNAVisionWindow(QMainWindow):
             slot()
 
     def _just_moved_on(self) -> bool:
-        """The run replaced the observation as the user was reacting to the last one."""
-        running = self.automatic and not self.paused
-        return running and time.monotonic() - self.shown_at < _SETTLE_SECONDS
+        """The window changed the observation as the user was reacting to the last one."""
+        return time.monotonic() - self.shown_at < _SETTLE_SECONDS
 
     @staticmethod
     def _button(text: str, slot: Callable[[], Any]) -> QPushButton:
@@ -665,19 +706,11 @@ class DNAVisionWindow(QMainWindow):
 
     # -- the automatic run ----------------------------------------------------
 
-    def _advance(self) -> None:
-        """Prepare the next observation, unless the user is looking at one."""
-        if self.closed or not self.automatic or self.paused or self.working:
+    def _fill(self) -> None:
+        """Keep the workers busy preparing observations. They never post."""
+        if self.closed or self.engine is None or not self.look_ahead:
             return
-        if self.held is not None:
-            prepared, self.held = self.held, None
-            self._accept(prepared)
-            return
-        if self.auto_done >= self.auto_goal:
-            count = f"{self.auto_done} observation" + ("" if self.auto_done == 1 else "s")
-            self._finish_run(f"{count} identified automatically.")
-            return
-        self.working = True
+        running = self.automatic and not self.paused
         engine = self.engine
         engine.is_known_name = self._known_name if self.taxonomy.ready else None
 
@@ -691,8 +724,45 @@ class DNAVisionWindow(QMainWindow):
                     log.debug("First photo failed", exc_info=True)
             return prepared
 
-        self._run(self.pool, work, self._prepared, self._preparing_failed)
-        self._refresh_buttons()
+        while (
+            not self.exhausted
+            and not self.blocked
+            and self.working < _WORKERS
+            and len(self.ready) + self.working < _AHEAD
+            and (running or self.idle_budget > 0)
+        ):
+            if not running:
+                self.idle_budget -= 1
+            self.working += 1
+            self._run(self.pool, work, self._prepared, self._preparing_failed)
+
+    def _advance(self) -> None:
+        """Show and post the next one, once the one on screen is done."""
+        self._fill()
+        if self.closed or not self.automatic or self.paused or self.posting is not None:
+            return
+        if self.auto_done >= self.auto_goal:
+            count = f"{self.auto_done} observation" + ("" if self.auto_done == 1 else "s")
+            self._finish_run(f"{count} identified automatically.")
+            return
+        while self.ready:
+            prepared = self.ready.popleft()
+            if time.monotonic() - prepared.made_at > _STALE_SECONDS:
+                self.exhausted = False
+                self.engine.requeue(prepared.obs_id)
+            elif prepared.assessment.automatic(self.cutoff.value()):
+                self._accept(prepared)
+                return
+            else:  # the cutoff went up meanwhile
+                self._set_aside(prepared)
+        self._fill()
+        if self.working:
+            self.activity.setText("Preparing the next one…")
+        elif self.blocked:
+            self._pause(f"Stopped: {self.blocked}")
+            self._alarm()
+        elif self.exhausted:
+            self._finish_run("No more barcoded observations to look at.")
 
     def _known_name(self, name: str) -> bool:
         wanted = name_key(name)
@@ -702,36 +772,40 @@ class DNAVisionWindow(QMainWindow):
         )
 
     def _prepared(self, prepared: Prepared | None) -> None:
-        self.working = False
+        self.working -= 1
         if prepared is None:
-            self._finish_run("No more barcoded observations to look at.")
-        elif self.paused:
-            self.held = prepared
-            self.activity.setText(f"Paused · #{prepared.obs_id} is ready")
+            self.exhausted = True
+        elif prepared.assessment.automatic(self.cutoff.value()):
+            self.ready.append(prepared)
+            for photo in self._all_photos(prepared):
+                self._warm_photo(photo)
         else:
-            self._accept(prepared)
+            self._set_aside(prepared)
+        self._refresh_titles()
+        self._advance()
 
     def _preparing_failed(self, exc: Exception) -> None:
-        self.working = False
-        if isinstance(exc, EngineStopped):
-            return
-        self._pause(f"Stopped: {exc}")
+        self.working -= 1
+        if not isinstance(exc, EngineStopped):
+            # What is ready can still be posted; the run stops when it runs out.
+            self.blocked = str(exc)
+            self._tell(f"Preparing stopped: {exc}")
+        self._advance()
 
-    def _accept(self, prepared: Prepared) -> None:
-        assessment = prepared.assessment
+    def _new_entry(self, prepared: Prepared) -> _Entry:
+        """Saved before anything is posted, so a crash loses nothing."""
         target = prepared.target
         entry = _Entry(
             prepared.obs_id,
             status.NEEDS_REVIEW,
-            assessment.dna_name,
+            prepared.assessment.dna_name,
             target.taxon_id if target else 0,
-            assessment.score,
+            prepared.assessment.score,
             source=self.config.source,
             account=self.account,
         )
         self._attach(entry, prepared)
         self.entries[entry.obs_id] = entry
-        # Saved before posting, so Vision isn't asked again whatever happens next.
         self._save(
             entry,
             status=entry.status,
@@ -740,19 +814,37 @@ class DNAVisionWindow(QMainWindow):
             score=entry.score,
             evidence=prepared.evidence(),
         )
-        if target is not None and assessment.automatic(self.cutoff.value()):
-            self.auto_done += 1
-            entry.automatic = True
-            self._show(entry)
-            self._post(entry, target, status.IDENTIFIED)
-        else:
-            self._place(entry)
-            self.statusBar().showMessage(
-                f"#{entry.obs_id} set aside for you: {self._why(entry)}", 15000
-            )
-            if self.current is None:
-                self._show(entry)
+        return entry
+
+    def _accept(self, prepared: Prepared) -> None:
+        entry = self._new_entry(prepared)
+        self.auto_done += 1
+        entry.automatic = True
+        self.posting = entry
+        self.activity.setText("Identifying…")
+        self._show(entry, unasked=True)
+        self._post(entry, prepared.target, status.IDENTIFIED)
+        self._sync_linked(entry, entry.name)
         self._refresh_titles()
+        self._fill()
+
+    def _set_aside(self, prepared: Prepared) -> None:
+        entry = self._new_entry(prepared)
+        self._place(entry)
+        self._tell(f"#{entry.obs_id} set aside for you: {self._why(entry)}")
+        for photo in self._all_photos(prepared):
+            self._warm_photo(photo)
+        if self.idle and not self.automatic:
+            self.idle = False
+            self.activity.setText(f"{len(self._waiting())} waiting for your review.")
+            self._show(entry, unasked=True)
+
+    def _posting_settled(self) -> None:
+        """Both sites have answered for the one on screen."""
+        entry = self.posting
+        if self.closed or entry is None or entry.busy or (entry.mirror and entry.mirror.busy):
+            return
+        self.posting = None
         self._advance()
 
     @staticmethod
@@ -772,6 +864,7 @@ class DNAVisionWindow(QMainWindow):
         """Hand over to the user: play the sound and start on the review list."""
         ran = self.automatic
         self.automatic = self.paused = False
+        self.idle_budget = _IDLE_AHEAD
         waiting = self._waiting()
         text = f"{len(waiting)} waiting for your review." if waiting else "Nothing is waiting for review."
         self.activity.setText(f"{message} {text}".strip())
@@ -779,8 +872,17 @@ class DNAVisionWindow(QMainWindow):
             self._chime()
             QApplication.alert(self)
         self._refresh_buttons()
+        self.idle = not waiting
         if waiting:
             self._show(waiting[0])
+        self._open_ahead()
+        self._fill()
+
+    def _open_ahead(self) -> None:
+        """Load the next few from earlier sessions before the user gets to them."""
+        for entry in self._waiting()[:4]:
+            if entry.prepared is None and not entry.loading and not entry.note:
+                self._load(entry)
 
     def _waiting(self) -> list[_Entry]:
         entries = []
@@ -796,6 +898,10 @@ class DNAVisionWindow(QMainWindow):
         if not self.automatic:
             self.auto_goal = self.auto_done + (self.config.auto_count or 25)
             self.automatic, self.paused = True, False
+            self.look_ahead = True
+            if self.exhausted:
+                self.exhausted = False
+                self.engine.restart()
             self._resume()
         elif self.paused:
             self._resume()
@@ -805,11 +911,16 @@ class DNAVisionWindow(QMainWindow):
     def _pause(self, message: str) -> None:
         self.paused = True
         self.resume_after_change = False
+        self.idle_budget = _IDLE_AHEAD
         self.activity.setText(message)
         self._refresh_buttons()
 
     def _resume(self) -> None:
-        self.paused = self.resume_after_change = False
+        self.paused = self.resume_after_change = self.idle = False
+        self.blocked = ""
+        for entry in tuple(self.problems):  # going on is a decision too
+            self._drop_problem(entry)
+        self._redraw_current()
         # Another workflow's trouble can have revoked permission to send these.
         stalled = [
             e.undo_id or e.action_id
@@ -819,9 +930,10 @@ class DNAVisionWindow(QMainWindow):
         self.manager.request_dispatch_actions(
             i for i in stalled if not self.manager.is_dispatch_authorized(i)
         )
-        self.activity.setText("Working…")
+        self.activity.setText("Identifying…")
         self._refresh_buttons()
         self._advance()
+        self._posting_settled()
 
     def _look_away(self) -> None:
         """The user wants to look at something: hold the run until they are done."""
@@ -835,11 +947,88 @@ class DNAVisionWindow(QMainWindow):
             if self.resume_after_change:
                 self._resume()
             return
+        if self.problems:
+            self._show(self.problems[0])
+            return
         waiting = self._waiting()
+        self.idle = not waiting
         if waiting:
             self._show(waiting[0])
+            self._open_ahead()
         else:
             self.activity.setText("Everything is reviewed.")
+        self.idle_budget = _IDLE_AHEAD
+        self._fill()
+
+    # -- when an ID can't be posted ----------------------------------------------
+
+    def _problem(self, entry: _Entry, why: str, retry: Callable[[], None]) -> None:
+        """Stop, sound the alarm and wait for the user."""
+        main = entry.parent or entry
+        entry.error, entry.retry = why, retry
+        if main not in self.problems:
+            self.problems.append(main)
+        if self.automatic:
+            self._pause("Stopped: an ID needs your attention.")
+        self._show(self.problems[0], unasked=True)
+        self._redraw_current()
+        self._alarm()
+
+    def _alarm(self) -> None:
+        if self.config.sound:
+            self._chime(alarm=True)
+        QApplication.alert(self)
+
+    @staticmethod
+    def _failed(main: _Entry) -> list[_Entry]:
+        return [e for e in (main, main.mirror) if e is not None and e.error]
+
+    def _drop_problem(self, main: _Entry) -> list[Callable[[], None]]:
+        """Clear the alert. Returns the ways to try again."""
+        retries = []
+        for entry in self._failed(main):
+            if entry.retry is not None:
+                retries.append(entry.retry)
+            entry.error, entry.retry = "", None
+        if main in self.problems:
+            self.problems.remove(main)
+        return retries
+
+    def _try_again(self) -> None:
+        main = self.current
+        if main is None or main not in self.problems or not self._account_ok():
+            return
+        retries = self._drop_problem(main)
+        if self.automatic and self.posting is None:
+            self.posting = main  # the run goes on once this has worked
+        for retry in retries:
+            retry()
+        self._redraw_current()
+        self._after_problem()
+
+    def _leave(self) -> None:
+        """Go on without it. What wasn't posted stays on the review list."""
+        main = self.current
+        if main is None or main not in self.problems:
+            return
+        self._drop_problem(main)
+        for entry in (main, main.mirror):
+            if entry is not None and entry.on_inat and entry.busy:
+                self.manager.cancel_unposted(entry.undo_id or entry.action_id)
+        self._redraw_current()
+        self._after_problem()
+
+    def _after_problem(self) -> None:
+        if self.problems:
+            self._show(self.problems[0], unasked=True)
+        elif self.automatic:
+            self._resume()
+        elif not self.current or not self.current.busy:
+            self._changed()
+
+    def _redraw_current(self) -> None:
+        if self.current is not None:
+            self._redraw(self.current)
 
     # -- posting --------------------------------------------------------------
 
@@ -879,6 +1068,15 @@ class DNAVisionWindow(QMainWindow):
             if replaces_old
             else None
         )
+        # The site's copy of the observation is only good until the first write.
+        subject = self._subject_of(entry)
+        snapshot = subject.snapshot if subject and not entry.written else None
+        if snapshot and time.monotonic() - subject.read_at > _SNAPSHOT_SECONDS:
+            snapshot = None
+        entry.written = True
+        entry.retry_post = partial(
+            self._post, entry, target, outcome, plain=plain, replaces_old=replaces_old
+        )
         entry.name, entry.taxon_id = target.name, target.taxon_id
         entry.status, entry.busy, entry.note = outcome, "posting…", ""
         entry.posted_at, entry.then, entry.undo_id, entry.checks = None, None, 0, 0
@@ -897,10 +1095,21 @@ class DNAVisionWindow(QMainWindow):
                     self.cancelled.is_set,
                     reason=AUTO_REASON if entry.automatic and outcome == status.IDENTIFIED else MANUAL_REASON,
                     only_if_new=outcome == status.IDENTIFIED,
+                    snapshot=snapshot,
                 ),
             )
         self._place(entry)
         self._redraw(entry)
+
+    @staticmethod
+    def _subject_of(entry: _Entry) -> Any:
+        """The observation as it was read, whichever site the entry is on."""
+        prepared = (entry.parent or entry).prepared
+        if prepared is None:
+            return None
+        if entry.parent is None:
+            return prepared.subject
+        return prepared.linked.subject if prepared.linked else None
 
     def _post_inat(self, entry: _Entry, target: Target, plain: bool) -> None:
         guard = None
@@ -919,7 +1128,7 @@ class DNAVisionWindow(QMainWindow):
                 guard=guard,
             )
         except ValueError as exc:
-            self._not_posted(entry, str(exc))
+            self._post_failed(entry, str(exc))
             return
         entry.action_id = result.action_id
         entry.write_ref = {"action_id": entry.action_id}
@@ -931,7 +1140,9 @@ class DNAVisionWindow(QMainWindow):
         _sent, rejected = self.manager.request_dispatch_actions_with_results((action_id,))
         # A duplicate of an ID that is already on its way isn't "queued" any more.
         if rejected and (self._journal(entry.obs_id, action_id) or {}).get("state") == "queued":
-            self._pause(rejected[0].reason)
+            self._problem(
+                entry, rejected[0].reason, partial(self._dispatch, entry, action_id)
+            )
 
     def _journal(self, obs_id: int, action_id: int) -> dict[str, Any] | None:
         return next(
@@ -952,7 +1163,19 @@ class DNAVisionWindow(QMainWindow):
             return
         self._place(entry)
         self._redraw(entry)
-        self._sync_linked(entry)
+
+    def _post_failed(self, entry: _Entry, why: str) -> None:
+        """An error, unlike a post that was skipped for a good reason."""
+        post, counted = entry.retry_post, entry.parent is None and entry.automatic
+
+        def again() -> None:
+            if counted:
+                entry.automatic = True
+                self.auto_done += 1
+            post()
+
+        self._not_posted(entry, why)
+        self._problem(entry, why, again)
 
     def _not_posted(self, entry: _Entry, why: str, *, outcome: str = status.NEEDS_REVIEW) -> None:
         """Nothing reached the site, so the observation goes back to the user."""
@@ -972,7 +1195,6 @@ class DNAVisionWindow(QMainWindow):
         self._place(entry)
         self._redraw(entry)
         self.statusBar().showMessage(f"{entry.where} wasn’t identified: {why}", 20000)
-        self._sync_linked(entry)  # an ID this one was meant to replace must not live on there
 
     def _action_changed(self, action: dict[str, Any]) -> None:
         # The Identify journal is about iNaturalist only.
@@ -1002,20 +1224,28 @@ class DNAVisionWindow(QMainWindow):
         elif state in {"failed_retryable", "failed_terminal"} and entry.busy:
             entry.busy = ""  # or cancelling would report back as another failure
             self.manager.cancel_unposted(entry.action_id)
-            self._not_posted(entry, "iNaturalist refused it")
-            if self.automatic and not self.paused:
-                self._pause("Stopped: iNaturalist refused an identification. Space continues.")
+            self._post_failed(entry, _why_refused(action))
 
     def _check_later(self, entry: _Entry, action_id: int, state: str) -> None:
         """Read the observation again to learn whether a write landed. Never resends."""
         if entry.checks >= _MAX_VERIFICATIONS:
+            then = entry.then
             entry.busy, entry.then = "", None
             entry.note = "couldn’t be confirmed; see Pending actions"
             self._place(entry)
-            self._redraw(entry)
+            undoing = action_id == entry.undo_id
+
+            def again() -> None:
+                # Every way of sending it again reads the observation first.
+                self.manager.cancel(action_id)
+                if undoing:
+                    entry.undo_id = 0
+                    self._replace(entry, then[0] if then else None)
+                elif entry.retry_post is not None:
+                    entry.retry_post()
+
+            self._problem(entry, "It couldn’t be confirmed that this went through.", again)
             return
-        if state == "ambiguous" and self.automatic and not self.paused:
-            self._pause("Stopped: the connection failed while posting. Space continues.")
         entry.busy = "checking…"
         self._place(entry)
 
@@ -1055,14 +1285,16 @@ class DNAVisionWindow(QMainWindow):
 
     def _mo_failed(self, entry: _Entry, exc: Exception) -> None:
         if isinstance(exc, MOWriteUncertain):
+            retry = entry.retry_post
             entry.busy, entry.then, entry.note = "", None, str(exc)
             self._place(entry)
-            self._redraw(entry)
-            if self.automatic and not self.paused:
-                self._pause(f"Stopped: {exc}")
-            return
-        why = "the window closed" if isinstance(exc, ReconciliationCancelled) else str(exc)
-        self._not_posted(entry, why)
+            self._problem(entry, str(exc), retry)
+        elif isinstance(exc, ReconciliationCancelled):
+            self._not_posted(entry, "the window closed")
+        elif isinstance(exc, MOAlreadyNamed):
+            self._not_posted(entry, str(exc))
+        else:
+            self._post_failed(entry, str(exc))
 
     # -- corrections ---------------------------------------------------------------
 
@@ -1132,7 +1364,11 @@ class DNAVisionWindow(QMainWindow):
                 return
             entry.busy, entry.then, entry.note = "", None, "the ID couldn’t be deleted"
             self._place(entry)
-            self._redraw(entry)
+            self._problem(
+                entry,
+                f"The ID couldn’t be deleted: {_why_refused(action)}",
+                partial(self._replace, entry, None),
+            )
 
     def _undone(self, entry: _Entry, note: str, target: Target | None = None) -> None:
         """The old ID is out of the way. A given ``target`` means that it isn't."""
@@ -1150,7 +1386,6 @@ class DNAVisionWindow(QMainWindow):
         self._save(entry, status=status.REMOVED, write_ref={}, posted_at=None)
         self._place(entry)
         self._redraw(entry)
-        self._sync_linked(entry)
 
     def _replace_mo(self, entry: _Entry, target: Target | None) -> None:
         ref = dict(entry.write_ref or {})
@@ -1165,20 +1400,23 @@ class DNAVisionWindow(QMainWindow):
             self.writes,
             partial(self.namer.remove, entry.obs_id, ref, recent=recent, cancelled=self.cancelled.is_set),
             lambda left: self._undone(entry, left, target),
-            partial(self._mo_undo_failed, entry),
+            partial(self._mo_undo_failed, entry, target),
         )
 
-    def _mo_undo_failed(self, entry: _Entry, exc: Exception) -> None:
+    def _mo_undo_failed(self, entry: _Entry, target: Target | None, exc: Exception) -> None:
         entry.busy, entry.note = "", str(exc)
         self._place(entry)
         self._redraw(entry)
+        if not isinstance(exc, ReconciliationCancelled):
+            self._problem(entry, str(exc), partial(self._replace, entry, target))
 
     # -- the linked record on the other site --------------------------------------------
 
     def _identify_linked(self) -> None:
         """The user wants it there whatever Vision made of its photos."""
-        if self.current is not None and self.link_button.isVisibleTo(self) and self.link_button.isEnabled():
-            self._sync_linked(self.current, asked=True)
+        entry = self.current
+        if entry is not None and self._can_link(entry):
+            self._sync_linked(entry, entry.name, asked=True)
 
     def _can_link(self, entry: _Entry) -> bool:
         """The ID stands here, and could still be made on the linked record."""
@@ -1194,23 +1432,22 @@ class DNAVisionWindow(QMainWindow):
             and not (mirror and (mirror.busy or mirror.is_posted or mirror.status == status.ALREADY))
         )
 
-    def _sync_linked(self, entry: _Entry, *, asked: bool = False) -> None:
-        """Give the linked record the name that was just confirmed here, or take our ID
-        back there when it was deleted here."""
+    def _sync_linked(self, entry: _Entry, name: str, *, asked: bool = False) -> None:
+        """Give the linked record the name this one is getting, at the same time, or
+        with no name take our ID back there."""
         if entry.parent is not None or not entry.linked_id:
             return
         if self.engine is None or self.engine.other is None:
             return
         mirror = entry.mirror
         live = mirror is not None and mirror.is_posted
-        if not entry.is_posted:
+        if not name:
+            if mirror is not None:
+                mirror.goal, mirror.ticket = "", mirror.ticket + 1
             if live:
                 self._replace(mirror, None)
             return
-        if entry.busy or not entry.posted_at:
-            return
-        name = entry.name
-        if live and not mirror.busy and same_name(mirror.name, name):
+        if live and same_name(mirror.goal or mirror.name, name):
             return
         if mirror is None:
             holder = self.mirrors.get(entry.linked_id)
@@ -1223,37 +1460,22 @@ class DNAVisionWindow(QMainWindow):
             self._place(entry)
             self._redraw(entry)
             return
-        mirror.ticket += 1
+        mirror.goal, mirror.ticket = name, mirror.ticket + 1
         ticket = mirror.ticket
-        if not live:
-            mirror.busy, mirror.note = "looking up the name…", ""
-        self._place(entry)
-        self._redraw(entry)
-        site, linked_id = self.engine.other, entry.linked_id
-
-        def find() -> tuple[Any, Target | None, str]:
-            subject = site.load_linked(linked_id, self.cancelled.is_set)
-            if subject is None:
-                raise LookupError("the linked record couldn’t be loaded")
-            return (subject, *site.resolve(name, subject, self.cancelled.is_set))
+        automatic = entry.status == status.IDENTIFIED and not asked
 
         def found(result: tuple[Any, Target | None, str]) -> None:
             if ticket != mirror.ticket:
                 return
             subject, target, problem = result
-            if not live:
-                mirror.busy = ""
-            if not entry.is_posted or not same_name(entry.name, name):
-                self._place(entry)  # changed meanwhile; it syncs again when settled
-                return
-            mirror.uuid, mirror.automatic = subject.uuid, entry.automatic
-            mine = [r.name for r in subject.my_identifications]
-            automatic = entry.status == status.IDENTIFIED and not asked
+            mirror.uuid, mirror.automatic = subject.uuid, automatic
             if live:
                 self._replace(mirror, target)
                 if target is None:
                     self._tell(f"{problem}, so your ID on {mirror.where} is being removed.")
                 return
+            mirror.busy = ""
+            mine = [r.name for r in subject.my_identifications]
             if any(same_name(n, name) for n in mine):
                 mirror.status, mirror.note = status.ALREADY, ""
                 if not self.store.known_ids(mirror.source, mirror.account, [mirror.obs_id]):
@@ -1268,14 +1490,37 @@ class DNAVisionWindow(QMainWindow):
             self._place(entry)
             self._redraw(entry)
 
+        linked = entry.prepared.linked if entry.prepared else None
+        if (
+            linked is not None
+            and not mirror.written
+            and (linked.target or linked.problem)
+            and same_name(name, entry.prepared.assessment.dna_name)
+        ):
+            # Looked up while it was being prepared.
+            found((linked.subject, linked.target, linked.problem))
+            return
+        if not live:
+            mirror.busy, mirror.note = "looking up the name…", ""
+        self._place(entry)
+        self._redraw(entry)
+        site, linked_id = self.engine.other, entry.linked_id
+
+        def find() -> tuple[Any, Target | None, str]:
+            subject = site.load_linked([linked_id], self.cancelled.is_set).get(linked_id)
+            if subject is None:
+                raise LookupError("the linked record couldn’t be loaded")
+            return (subject, *site.resolve(name, subject, self.cancelled.is_set))
+
         def lost(exc: Exception) -> None:
             if ticket != mirror.ticket:
                 return
             if not live:
                 mirror.busy = ""
+            mirror.goal = ""
             mirror.note = f"not {'changed' if live else 'identified'}: {exc}"
             self._place(entry)
-            self._redraw(entry)
+            self._problem(mirror, str(exc), partial(self._sync_linked, entry, name, asked=asked))
 
         self._run(self.reads, find, found, lost)
 
@@ -1324,11 +1569,13 @@ class DNAVisionWindow(QMainWindow):
         """Use a name the user picked, whatever was there before."""
         if not self._account_ok():
             return
+        self._drop_problem(entry)
         if entry.is_posted:
             self._replace(entry, target)
         elif not entry.busy:
             entry.automatic = False
             self._post(entry, target, status.APPROVED)
+        self._sync_linked(entry, target.name)
         self._changed()
 
     def _choose(self) -> None:
@@ -1381,6 +1628,7 @@ class DNAVisionWindow(QMainWindow):
         entry = self.current
         if self._just_moved_on() or entry is None or not self.skip_button.isEnabled():
             return
+        self._drop_problem(entry)
         entry.status, entry.note = status.SKIPPED, ""
         self._save(entry, status=status.SKIPPED)
         self._place(entry)
@@ -1406,7 +1654,9 @@ class DNAVisionWindow(QMainWindow):
             ),
         )
         if answer == QMessageBox.StandardButton.Yes:
+            self._drop_problem(entry)
             self._replace(entry, None)
+            self._sync_linked(entry, "")
             self._changed()
         elif was_running:
             self._resume()
@@ -1438,8 +1688,18 @@ class DNAVisionWindow(QMainWindow):
             return
         self.opening = entry.obs_id
         self._tell(f"Loading #{entry.obs_id}…")
+        self._load(entry)
+
+    def _load(self, entry: _Entry) -> None:
+        """Read an entry of an earlier session, and show it if the user is waiting."""
+        if entry.loading:
+            return
+        entry.loading = True
 
         def opened(prepared: Prepared) -> None:
+            entry.loading = False
+            for photo in self._all_photos(prepared):
+                self._warm_photo(photo)
             self._attach(entry, prepared)
             if entry.status == status.NEEDS_REVIEW:
                 entry.score = prepared.assessment.score
@@ -1451,6 +1711,7 @@ class DNAVisionWindow(QMainWindow):
                 self._show(entry)
 
         def missing(exc: Exception) -> None:
+            entry.loading = False
             entry.note = str(exc)
             self._place(entry)
             if self.opening == entry.obs_id:
@@ -1499,6 +1760,9 @@ class DNAVisionWindow(QMainWindow):
         item.setForeground(QColor(self._color(entry)))
         item.setToolTip(text)
         self._refresh_titles()
+        if entry is self.posting:
+            # Later, as the caller may have more to do on this entry.
+            QTimer.singleShot(0, self._posting_settled)
 
     def _color(self, entry: _Entry) -> str:
         if entry.note and not entry.busy:
@@ -1520,10 +1784,13 @@ class DNAVisionWindow(QMainWindow):
             extras.append(f"{self.passed} passed over")
         if self.failed:
             extras.append(f"{self.failed} failed")
+        if self.look_ahead:
+            extras.append(f"{len(self.ready)} ready")
         self.counter.setText("  ·  ".join([t for t in (text, *extras) if t]))
 
     def _progress(self, text: str) -> None:
-        if not self.closed and not self.paused:
+        # Only worth showing when the user has nothing else to look at.
+        if not self.closed and self.automatic and not self.paused and self.posting is None:
             self.activity.setText(text)
 
     def _passed_over(self, obs_id: int, outcome: str, why: str) -> None:
@@ -1542,7 +1809,7 @@ class DNAVisionWindow(QMainWindow):
 
     # -- the observation ---------------------------------------------------------------------
 
-    def _show(self, entry: _Entry) -> None:
+    def _show(self, entry: _Entry, *, unasked: bool = False) -> None:
         if entry.prepared is None:
             item = self.items.get(entry.obs_id)
             if item is not None:
@@ -1559,7 +1826,7 @@ class DNAVisionWindow(QMainWindow):
         self._redraw(entry)
         if not changed:
             return
-        self.shown_at = time.monotonic()
+        self.shown_at = time.monotonic() if unasked else 0.0
         self._images.clear()
         self._wanted.clear()
         self.strip.clear()
@@ -1602,6 +1869,9 @@ class DNAVisionWindow(QMainWindow):
             + f"<br>Now: {html.escape(subject.current_name)}<br>{details}"
             + (f"<br>{html.escape(linked)}" if linked else "")
         )
+        failed = self._failed(entry)
+        self.alert_text.setText("\n".join(f"{e.where}: {e.error}" for e in failed))
+        self.alert_box.setVisible(bool(failed))
         self.info.setHtml(self._info_html(entry))
         self._refresh_names(entry)
         self._refresh_buttons()
@@ -1610,6 +1880,7 @@ class DNAVisionWindow(QMainWindow):
         while self.names_row.count():
             widget = self.names_row.takeAt(0).widget()
             if widget is not None:
+                widget.hide()  # out of the layout it would float until it is deleted
                 widget.deleteLater()
         prepared = entry.prepared
         chances = {name_key(n): c for n, c in vision_names(prepared.vision, "species")}
@@ -1793,9 +2064,26 @@ class DNAVisionWindow(QMainWindow):
     def _current_photos(self) -> tuple[Photo, ...]:
         """The observation's own, then the linked record's to compare with."""
         prepared = self.current.prepared if self.current else None
-        if prepared is None:
-            return ()
-        return prepared.subject.photos + (prepared.linked.subject.photos if prepared.linked else ())
+        return self._all_photos(prepared) if prepared else ()
+
+    @staticmethod
+    def _all_photos(prepared: Prepared) -> tuple[Photo, ...]:
+        linked = prepared.linked.subject.photos if prepared.linked else ()
+        return prepared.subject.photos + linked
+
+    def _warm_photo(self, photo: Photo) -> None:
+        """Fetch to disk only, after anything that is wanted on screen."""
+
+        def work() -> None:
+            for kind in ("thumb", "full"):
+                if self.cancelled.is_set():
+                    return
+                try:
+                    self._photo_bytes(photo, kind)
+                except Exception as exc:
+                    log.debug("Photo %s failed: %s", photo.photo_id, type(exc).__name__)
+
+        self.photos.start(work, -1)
 
     def _show_photo(self, index: int) -> None:
         photos = self._current_photos()
@@ -1823,13 +2111,13 @@ class DNAVisionWindow(QMainWindow):
 
     # -- sound and closing ---------------------------------------------------------------------------
 
-    def _chime(self) -> None:
+    def _chime(self, *, alarm: bool = False) -> None:
         try:
             from PySide6.QtMultimedia import QSoundEffect
 
-            path = Path(self.settings.cache_dir) / "dna_vision_done.wav"
+            path = Path(self.settings.cache_dir) / f"dna_vision_{'alarm' if alarm else 'done'}.wav"
             if not path.exists():
-                write_chime(path)
+                write_chime(path, ALARM_NOTES if alarm else DONE_NOTES)
             self._sound = QSoundEffect(self)
             self._sound.setSource(QUrl.fromLocalFile(str(path)))
             self._sound.setVolume(0.7)
@@ -1854,6 +2142,20 @@ class DNAVisionWindow(QMainWindow):
         for entry in tuple(self.unsent):  # dropped with the pool's queue
             self._save(entry, status=status.NEEDS_REVIEW, write_ref={})
         super().closeEvent(event)
+
+
+def _why_refused(action: dict[str, Any]) -> str:
+    """The journal keeps a status code, never the server's own words."""
+    try:
+        details = json.loads(action.get("last_error_json") or "{}")
+    except ValueError:
+        details = {}
+    code = details.get("status") if isinstance(details, dict) else None
+    if code in {401, 403}:
+        return "iNaturalist didn’t accept your sign-in. Sign in again, then try again."
+    if code:
+        return f"iNaturalist refused it (HTTP {code})."
+    return "iNaturalist couldn’t be reached."
 
 
 def _vision_html(vision: dict[str, Any], dna_name: str) -> str:
@@ -1882,11 +2184,15 @@ def _remarks_html(remarks: tuple[Remark, ...], flagged: frozenset[int]) -> str:
     return "".join(parts)
 
 
-def write_chime(path: Path) -> None:
-    """Two rising notes, about half a second."""
+DONE_NOTES = ((659.25, 0.16), (987.77, 0.42))
+ALARM_NOTES = ((440.0, 0.18), (330.0, 0.18), (440.0, 0.18), (330.0, 0.4))
+
+
+def write_chime(path: Path, notes: tuple[tuple[float, float], ...] = DONE_NOTES) -> None:
+    """Notes of (hertz, seconds), each fading out."""
     rate = 44100
     frames = bytearray()
-    for note, seconds in ((659.25, 0.16), (987.77, 0.42)):
+    for note, seconds in notes:
         count = int(rate * seconds)
         for i in range(count):
             level = math.sin(2 * math.pi * note * i / rate) * math.exp(-4.5 * i / count)

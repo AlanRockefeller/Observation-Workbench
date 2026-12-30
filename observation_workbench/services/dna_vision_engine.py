@@ -4,7 +4,8 @@
 permanent reviewed list, names the barcode, asks Vision, scores the pair, and hands back
 the next observation worth showing. It never writes to either site: the window posts.
 
-Everything here blocks, so it runs in a worker. Only one ``next()`` runs at a time.
+Everything here blocks, so it runs in workers. Several ``next()`` calls may run at once;
+they share the walk and take turns starting Vision requests.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import html
 import json
 import logging
 import re
+import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -120,6 +122,7 @@ class Prepared:
     assessment: Assessment
     target: Target | None = None
     linked: Linked | None = None
+    made_at: float = field(default_factory=time.monotonic)
 
     @property
     def obs_id(self) -> int:
@@ -147,7 +150,7 @@ class Site(Protocol):
 
     def load(self, ids: Sequence[int], cancelled: Cancelled) -> dict[int, Subject]: ...
 
-    def load_linked(self, obs_id: int, cancelled: Cancelled) -> Subject | None: ...
+    def load_linked(self, ids: Sequence[int], cancelled: Cancelled) -> dict[int, Subject]: ...
 
     def resolve(
         self, name: str, subject: Subject, cancelled: Cancelled
@@ -230,8 +233,8 @@ class INatSite:
                 )
         return subjects
 
-    def load_linked(self, obs_id: int, cancelled: Cancelled) -> Subject | None:
-        return self.load([obs_id], cancelled).get(obs_id)
+    def load_linked(self, ids: Sequence[int], cancelled: Cancelled) -> dict[int, Subject]:
+        return self.load(ids, cancelled)
 
     def resolve(
         self, name: str, subject: Subject, cancelled: Cancelled
@@ -451,9 +454,9 @@ class MOSite:
             for row in rows
         ]
 
-    def load_linked(self, obs_id: int, cancelled: Cancelled) -> Subject | None:
-        """For the names and comments only; its sequences aren't compared."""
-        return self._load([obs_id], cancelled, sequences=False).get(obs_id)
+    def load_linked(self, ids: Sequence[int], cancelled: Cancelled) -> dict[int, Subject]:
+        """For the names and comments only; the sequences aren't compared."""
+        return self._load(ids, cancelled, sequences=False)
 
     def load(self, ids: Sequence[int], cancelled: Cancelled) -> dict[int, Subject]:
         return self._load(ids, cancelled, sequences=True)
@@ -462,16 +465,20 @@ class MOSite:
         self, ids: Sequence[int], cancelled: Cancelled, *, sequences: bool
     ) -> dict[int, Subject]:
         payload = self.client.observations(ids, cancelled)
+        records = [r for r in results_from_payload(payload) if _int(r.get("id"))]
+        # Only the namings endpoint says when each name was proposed.
+        disputed = [_int(r["id"]) for r in records if len(r.get("namings") or []) > 1]
+        dates = (
+            {
+                _int(n.get("id")): str(n.get("created_at") or "")
+                for n in self.client.namings_for(disputed, cancelled)
+            }
+            if disputed
+            else {}
+        )
         subjects = {}
-        for raw in results_from_payload(payload):
-            obs_id = _int(raw.get("id"))
-            if not obs_id:
-                continue
-            dates: dict[int, str] = {}
-            if len(raw.get("namings") or []) > 1:
-                # Only this endpoint says when each name was proposed.
-                dated = self.client.namings_for(obs_id, cancelled)
-                dates = {_int(n.get("id")): str(n.get("created_at") or "") for n in dated}
+        for raw in records:
+            obs_id = _int(raw["id"])
             if sequences:
                 rows = self._with_bases(_dicts(raw.get("sequences")), cancelled)
                 raw = {**raw, "sequences": rows}
@@ -635,6 +642,8 @@ def subject_from_mo(
             str(row["bases"]) for row in _dicts(raw.get("sequences")) if _is_its_row(row)
         ),
         sequenced_at=sequenced_at,
+        snapshot=raw,
+        read_at=time.monotonic(),
         linked=tuple(
             dict.fromkeys(
                 obs_id
@@ -712,12 +721,29 @@ class DNAVisionEngine:
         self._pages: Iterator[list[int]] | None = None
         self._loaded: dict[int, Subject] = {}
         self._tried: set[int] = set()
+        self._finished = False
+        self._failures = 0
+        self._walk_lock = threading.RLock()
+        self._linked_records: dict[int, Subject] = {}
+        self._linked_lock = threading.Lock()
+        self._vision_lock = threading.Lock()
+
+    def restart(self) -> None:
+        """Walk the list again from the start, for what was added meanwhile."""
+        with self._walk_lock:
+            self._finished = False
+
+    def requeue(self, obs_id: int) -> None:
+        """Prepare one again, with whatever has been said since."""
+        with self._walk_lock:
+            self._loaded.pop(obs_id, None)
+            self._put_back(obs_id)
+            self._finished = False
 
     # -- the walk ---------------------------------------------------------
 
     def next(self, cancelled: Cancelled) -> Prepared | None:
         """The next observation to post or show, or None when none are left."""
-        failures = 0
         while True:
             _check(cancelled)
             obs_id = 0
@@ -742,46 +768,57 @@ class DNAVisionEngine:
                     self._put_back(obs_id)
                 log.warning("DNA + Vision ID: observation %s failed: %s", obs_id or "list", type(exc).__name__)
                 log.debug("DNA + Vision ID failure", exc_info=True)
-                failures += 1
-                if not obs_id or failures >= _MAX_FAILURES_IN_A_ROW or _needs_sign_in(exc):
+                self._failures += 1
+                if (
+                    not obs_id
+                    or self._failures >= _MAX_FAILURES_IN_A_ROW
+                    or _needs_sign_in(exc)
+                ):
+                    self._failures = 0
                     raise EngineBlocked(message) from exc
                 self.events.passed_over(obs_id, "failed", message)
                 continue
-            failures = 0
+            self._failures = 0
             if prepared is not None:
                 return prepared
 
     def _put_back(self, obs_id: int) -> None:
-        if obs_id:
-            self._tried.discard(obs_id)
-            self._queue.insert(0, obs_id)
-        else:
-            # The search itself broke off, and a generator that raised is finished.
-            self._pages = None
+        with self._walk_lock:
+            if obs_id:
+                self._tried.discard(obs_id)
+                self._queue.insert(0, obs_id)
+            else:
+                # The search itself broke off, and a generator that raised is finished.
+                self._pages = None
 
     def _next_id(self, cancelled: Cancelled) -> int:
-        while not self._queue:
-            if self._pages is None:
-                self.events.progress("Looking for barcoded observations…")
-                self._pages = self.site.candidate_ids(cancelled)
-            page = next(self._pages, None)
-            if page is None:
-                self._pages = None
-                return 0
-            known = self.store.known_ids(self.site.source, self.site.account, page)
-            self._queue = [i for i in page if i not in known and i not in self._tried]
-        obs_id = self._queue.pop(0)
-        self._tried.add(obs_id)
-        return obs_id
+        with self._walk_lock:
+            while not self._queue:
+                if self._finished:
+                    return 0
+                if self._pages is None:
+                    self.events.progress("Looking for barcoded observations…")
+                    self._pages = self.site.candidate_ids(cancelled)
+                page = next(self._pages, None)
+                if page is None:
+                    self._pages = None
+                    self._finished = True
+                    return 0
+                known = self.store.known_ids(self.site.source, self.site.account, page)
+                self._queue = [i for i in page if i not in known and i not in self._tried]
+            obs_id = self._queue.pop(0)
+            self._tried.add(obs_id)
+            return obs_id
 
     def _subject(self, obs_id: int, cancelled: Cancelled) -> Subject | None:
-        if obs_id not in self._loaded:
-            self.events.progress(f"Loading #{obs_id}…")
-            # iNaturalist loads a batch in one request. MO images and names need
-            # more requests per observation, so those are read one at a time.
-            ahead = _DETAIL_BATCH - 1 if self.site.source == SOURCE_INAT else 0
-            self._loaded = self.site.load([obs_id, *self._queue[:ahead]], cancelled)
-        return self._loaded.pop(obs_id, None)
+        with self._walk_lock:
+            if obs_id not in self._loaded:
+                self.events.progress(f"Loading #{obs_id}…")
+                # Both sites give many in one request, and MO allows only one every
+                # five seconds.
+                batch = [obs_id, *self._queue[: _DETAIL_BATCH - 1]]
+                self._loaded |= self.site.load(batch, cancelled)
+            return self._loaded.pop(obs_id, None)
 
     def _prepare(self, obs_id: int, cancelled: Cancelled) -> Prepared | None:
         subject = self._subject(obs_id, cancelled)
@@ -849,7 +886,7 @@ class DNAVisionEngine:
             return None
         there = SOURCE_LABELS[self.other.source]
         self.events.progress(f"Reading the linked {there} record…")
-        linked = self.other.load_linked(subject.linked[0], cancelled)
+        linked = self._linked_subject(subject.linked[0], cancelled)
         if linked is None:
             return None  # deleted, most likely
         target, problem = (
@@ -865,6 +902,21 @@ class DNAVisionEngine:
                 if exc.status_code != 422:  # no usable photos
                     raise
         return Linked(linked, target, problem, seen, same_fungus(name, vision, seen))
+
+    def _linked_subject(self, obs_id: int, cancelled: Cancelled) -> Subject | None:
+        """Read it along with the linked records of what comes next."""
+        with self._linked_lock:
+            if obs_id not in self._linked_records:
+                with self._walk_lock:
+                    coming = [
+                        s.linked[0] for s in self._loaded.values() if len(s.linked) == 1
+                    ]
+                wanted = [i for i in dict.fromkeys(coming) if i not in self._linked_records]
+                self._linked_records |= self.other.load_linked(
+                    [obs_id, *(i for i in wanted if i != obs_id)], cancelled
+                )
+            # Taken, so that judging it again reads it again.
+            return self._linked_records.pop(obs_id, None)
 
     def reopen(self, row: ReviewedRow, cancelled: Cancelled) -> Prepared:
         """Load a remembered observation as it is now, with the Vision answers kept."""
@@ -943,8 +995,7 @@ class DNAVisionEngine:
                 if attempt == 0:
                     result = self.vision.kept_answer(source, obs_id, token)
                 if result is None:
-                    self._wait(self.vision_delay(), cancelled)
-                    self.vision_started()
+                    self._take_turn(cancelled)
                     result = self.vision.identify(source, obs_id, token)
                 break
             except MycomapVisionError as exc:
@@ -960,6 +1011,16 @@ class DNAVisionEngine:
         answer = _trim(result)
         self.store.save_vision_answer(source, obs_id, answer)
         return answer
+
+    def _take_turn(self, cancelled: Cancelled) -> None:
+        """Wait until another Vision request may start, and count it."""
+        while True:
+            with self._vision_lock:
+                delay = self.vision_delay()
+                if delay <= 0:
+                    self.vision_started()
+                    return
+            self._wait(min(delay, 1.0), cancelled)
 
     @staticmethod
     def _wait(seconds: float, cancelled: Cancelled) -> None:
@@ -1025,12 +1086,32 @@ AUTO_REASON = (
 MANUAL_REASON = "ITS barcode and photos, reviewed by hand"
 
 
+class MOAlreadyNamed(RuntimeError):
+    """The account gave the observation another name meanwhile. Not an error."""
+
+
 class MOWriteUncertain(RuntimeError):
     """The request may have reached Mushroom Observer. Never repeat it blindly."""
 
 
+def _accepted(payload: Mapping[str, Any]) -> bool:
+    """MO reports some refusals as mere notices at HTTP 200; any notice is a doubt."""
+    return not payload.get("errors")
+
+
+def _only_id(payload: Mapping[str, Any]) -> int:
+    results = payload.get("results")
+    if not isinstance(results, list) or len(results) != 1:
+        return 0
+    return _int(results[0].get("id") if isinstance(results[0], dict) else results[0])
+
+
 class MONamer:
-    """Proposes names and votes on Mushroom Observer, reading before and after."""
+    """Proposes names and votes on Mushroom Observer.
+
+    Requests there are five seconds apart, so the observation is only read again when
+    MO's answer to a write leaves any doubt.
+    """
 
     def __init__(self, client: MOClient, user_id: int, api_key: str) -> None:
         self._client = client
@@ -1081,32 +1162,35 @@ class MONamer:
         *,
         reason: str,
         only_if_new: bool = False,
+        snapshot: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Vote for a name, proposing it first if nobody has.
 
-        ``only_if_new`` refuses when this account named the observation meanwhile.
+        ``only_if_new`` refuses when this account named the observation already.
+        ``snapshot`` is the observation as read a short while ago, before any write.
         """
-        state = self._state(obs_id, cancelled)
+        state = snapshot or self._state(obs_id, cancelled)
         naming = self._naming(state, name_id=name_id)
         naming_id = _int(naming.get("id"))
         before = self._my_vote(state, naming_id) if naming_id else 0.0
         if naming_id and before >= MO_VOTE:
             return {"naming_id": naming_id, "created": False, "previous_vote": before, "unchanged": True}
         if only_if_new and (others := self._my_other_names(state, name_id)):
-            raise RuntimeError(f"You already named this {others[0]}")
+            raise MOAlreadyNamed(f"You already named this {others[0]}")
         try:
             if naming_id:
-                self._client.vote_on_naming(self._key, naming_id, MO_VOTE, cancelled)
+                answer = self._client.vote_on_naming(self._key, naming_id, MO_VOTE, cancelled)
             else:
-                self._client.create_naming(
+                answer = self._client.create_naming(
                     self._key, obs_id, name_id, cancelled, vote=MO_VOTE, references=reason
                 )
+            made = naming_id or _only_id(answer)
+            if made and _accepted(answer):
+                return {"naming_id": made, "created": not naming_id, "previous_vote": before}
         except MOAPIError as exc:
             if not exc.outcome_unknown:
                 raise
-        # MO reports some refusals as mere notices at HTTP 200, so only reading the
-        # observation again proves anything. This read finishes even if the window
-        # closed meanwhile.
+        # This read finishes even if the window closed meanwhile.
         after = self._read_back(obs_id)
         landed = self._naming(after, name_id=name_id) if after else {}
         landed_id = _int(landed.get("id"))
@@ -1119,14 +1203,11 @@ class MONamer:
     def remove(self, obs_id: int, ref: Mapping[str, Any], *, recent: bool, cancelled: Cancelled) -> str:
         """Undo :meth:`apply`. Returns what was left behind, if anything."""
         naming_id = _int(ref.get("naming_id"))
-        state = self._state(obs_id, cancelled)
-        if not self._naming(state, naming_id=naming_id):
-            return ""
         previous = _float(ref.get("previous_vote"))
         left = ""
-        after = None
         if ref.get("created") and recent:
-            self._send(lambda: self._client.delete_naming(self._key, naming_id, cancelled))
+            if self._send(lambda: self._client.delete_naming(self._key, naming_id, cancelled)):
+                return ""
             after = self._read_back(obs_id)
             if after is not None and not self._naming(after, naming_id=naming_id):
                 return ""
@@ -1137,7 +1218,10 @@ class MONamer:
             )
         elif ref.get("created"):
             left = "The old name is over a day old, so only your vote was removed."
-        self._send(lambda: self._client.vote_on_naming(self._key, naming_id, previous, cancelled))
+        if self._send(
+            lambda: self._client.vote_on_naming(self._key, naming_id, previous, cancelled)
+        ):
+            return left
         after = self._read_back(obs_id)
         if after is None or self._my_vote(after, naming_id) > previous:
             raise MOWriteUncertain(
@@ -1146,14 +1230,16 @@ class MONamer:
         return left
 
     @staticmethod
-    def _send(write: Callable[[], Any]) -> None:
-        """A refusal or a lost answer is settled by reading the observation again."""
+    def _send(write: Callable[[], Mapping[str, Any]]) -> bool:
+        """True when MO plainly accepted it. A refusal or a lost answer is settled by
+        reading the observation again."""
         try:
-            write()
+            return _accepted(write())
         except MOAPIError as exc:
             if exc.status_code in {401, 403}:
                 raise
             log.warning("Mushroom Observer write: %s", exc.error_code or exc.status_code)
+            return False
 
     def _read_back(self, obs_id: int) -> dict[str, Any] | None:
         try:

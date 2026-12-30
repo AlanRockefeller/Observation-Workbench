@@ -11,8 +11,9 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Iterator, Optional
 
 import httpx
 
@@ -130,6 +131,8 @@ class MOClient:
         self._lock = threading.Lock()
         self._last_finished = 0.0
         self._last_runtime = 0.0
+        self._writes_waiting = 0
+        self._count_lock = threading.Lock()
         # Separate transport for the image hosts: absolute URLs rather than
         # MO_API_BASE, and redirects MUST be followed because an archived
         # original is served by redirecting to the storage bucket. The API
@@ -146,6 +149,29 @@ class MOClient:
     def close(self) -> None:
         self._client.close()
         self._image_client.close()
+
+    @contextmanager
+    def _read_turn(self, cancelled: Callable[[], bool]) -> Iterator[None]:
+        """Hold the lock for one read, sitting out the spacing without it.
+
+        A write then never queues behind reads that are only waiting: someone is
+        watching the write, while reads are often made ahead of time.
+        """
+        while True:
+            before = self._last_finished
+            self._wait(cancelled)
+            self._lock.acquire()
+            if cancelled() or (
+                before == self._last_finished and not self._writes_waiting
+            ):
+                break
+            # Another request went first, or a write is waiting to.
+            self._lock.release()
+            time.sleep(0.05)
+        try:
+            yield
+        finally:
+            self._lock.release()
 
     def _wait(self, cancelled: Callable[[], bool]) -> None:
         minimum = max(5.0, self._last_runtime)
@@ -287,7 +313,7 @@ class MOClient:
         *,
         accept_help_error: bool = False,
     ) -> dict[str, Any]:
-        with self._lock:
+        with self._read_turn(cancelled):
             self._wait(cancelled)
             if cancelled():
                 raise ReconciliationCancelled("Reconciliation scan cancelled")
@@ -568,17 +594,13 @@ class MOClient:
         return _results(payload)
 
     def namings_for(
-        self, observation_id: int, cancelled: Callable[[], bool]
+        self, observation_ids: Iterable[int], cancelled: Callable[[], bool]
     ) -> list[dict[str, Any]]:
-        """Read an observation's proposed names with their dates, which the
-        observation's own record leaves out."""
-        return _results(
-            self._get(
-                "namings",
-                {"observation": int(observation_id), "detail": "high"},
-                cancelled,
-            )
-        )
+        """Read observations' proposed names with their dates, which the
+        observations' own records leave out."""
+        return self._batched("namings", "observation", observation_ids, cancelled)[
+            "results"
+        ]
 
     def create_naming(
         self,
@@ -941,6 +963,23 @@ class MOClient:
         files: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         """Submit one unsafe API2 request exactly once, then return for verification."""
+        with self._count_lock:
+            self._writes_waiting += 1
+        try:
+            return self._write_now(method, endpoint, data, cancelled, files=files)
+        finally:
+            with self._count_lock:
+                self._writes_waiting -= 1
+
+    def _write_now(
+        self,
+        method: str,
+        endpoint: str,
+        data: dict[str, Any],
+        cancelled: Callable[[], bool],
+        *,
+        files: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
         with self._lock:
             self._wait(cancelled)
             if cancelled():

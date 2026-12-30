@@ -124,6 +124,8 @@ class FakeINat:
         self.observations = {o["id"]: o for o in observations}
         self.writes: list[tuple] = []
         self.fail_delete = False
+        self.refuse_posts = False
+        self.gate = None  # a threading.Event that posts wait for
         self.reads = 0
 
     def _by_uuid(self, uuid: str) -> dict:
@@ -161,6 +163,10 @@ class FakeINat:
 
     def create_identification_v2(self, token, uuid, taxon_id, body="", disagreement=None):
         obs = self._by_uuid(uuid)
+        if self.gate is not None:
+            self.gate.wait(10)
+        if self.refuse_posts:
+            raise INatAPIError("no", status_code=422, request_phase="unsafe_write", response_received=True)
         self.writes.append(("identify", obs["id"], taxon_id, disagreement))
         for other in obs["identifications"]:
             if other["user"]["login"] == LOGIN:
@@ -248,6 +254,8 @@ class FakeMO:
         self.next_id = 900
         self.locked: set[int] = set()  # namings that MO won't delete
         self.drop_answer = False
+        self.refuse: Exception | None = None
+        self.reads = 0
 
     def sequences_page(self, page, cancelled, *, observer=""):
         rows = [
@@ -258,26 +266,31 @@ class FakeMO:
         return {"number_of_pages": 2, "results": rows[:1] if page == 1 else rows[1:]}
 
     def observations(self, ids, cancelled):
-        return {"results": [copy.deepcopy(self.observations_by_id[i]) for i in ids]}
+        self.reads += 1
+        return {"results": [copy.deepcopy(self.observations_by_id[i]) for i in ids if i in self.observations_by_id]}
 
     def observation(self, obs_id, cancelled, *, detail="high"):
         return self.observations([obs_id], cancelled)
 
-    def namings_for(self, obs_id, cancelled):
+    def namings_for(self, ids, cancelled):
+        self.reads += 1
         return [
             {"id": n["id"], "created_at": n.get("_created", "2026-01-01T00:00:00.000Z")}
+            for obs_id in ids
             for n in self.observations_by_id[obs_id].get("namings", [])
         ]
 
     def names_matching(self, name, cancelled):
         return [n for n in self.name_records if n["name"] == name]
 
-    def _answer(self):
+    def _answer(self, *ids):
         if self.drop_answer:
             raise MOAPIError("namings", None, "lost", outcome_unknown=True)
-        return {"results": []}
+        return {"results": list(ids)}
 
     def create_naming(self, key, obs_id, name_id, cancelled, *, vote, references):
+        if self.refuse:
+            raise self.refuse
         obs = self.observations_by_id[obs_id]
         self.next_id += 1
         self.writes.append(("propose", obs_id, name_id, vote, references))
@@ -286,7 +299,7 @@ class FakeMO:
              "owner": {"id": 7, "login_name": LOGIN}, "confidence": vote}
         )
         self._set_vote(obs, self.next_id, vote)
-        return self._answer()
+        return self._answer(self.next_id)
 
     @staticmethod
     def _set_vote(obs, naming_id, vote):
@@ -300,14 +313,15 @@ class FakeMO:
             if any(n["id"] == naming_id for n in obs.get("namings", [])):
                 self.writes.append(("vote", obs["id"], naming_id, vote))
                 self._set_vote(obs, naming_id, vote)
-        return self._answer()
+        return self._answer(naming_id)
 
     def delete_naming(self, key, naming_id, cancelled):
-        if naming_id not in self.locked:  # a refusal is only a notice at HTTP 200
-            for obs in self.observations_by_id.values():
-                obs["namings"] = [n for n in obs.get("namings", []) if n["id"] != naming_id]
-                obs["votes"] = [v for v in obs.get("votes", []) if v["naming_id"] != naming_id]
-            self.writes.append(("delete", naming_id))
+        if naming_id in self.locked:  # a refusal is only a notice at HTTP 200
+            return {"results": [], "errors": [{"code": "API2::NamingLocked", "fatal": "false"}]}
+        for obs in self.observations_by_id.values():
+            obs["namings"] = [n for n in obs.get("namings", []) if n["id"] != naming_id]
+            obs["votes"] = [v for v in obs.get("votes", []) if v["naming_id"] != naming_id]
+        self.writes.append(("delete", naming_id))
         return self._answer()
 
     def download_image(self, url, cancelled=None):

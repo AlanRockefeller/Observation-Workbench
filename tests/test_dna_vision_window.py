@@ -3,6 +3,7 @@ against stand-ins for the sites."""
 
 import os
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -32,6 +33,8 @@ from dna_vision_fakes import (
 from PySide6.QtCore import QThreadPool
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from observation_workbench.api.mycomap_vision import MycomapVisionError
+from observation_workbench.reconciliation.mo_client import MOAPIError
 from observation_workbench.services import dna_vision_store as status
 from observation_workbench.services.dna_vision import Target
 from observation_workbench.services.dna_vision_engine import (
@@ -48,6 +51,7 @@ from observation_workbench.ui.dna_vision_dialogs import DNAVisionConfig
 
 GOOD = vision(("Amanita muscaria", 0.8), ("Amanita pantherina", 0.1))
 POOR = vision(("Russula emetica", 0.8))
+ORIGINAL_POST = FakeINat.create_identification_v2
 WRONG = Target(PANTHERINA["id"], PANTHERINA["name"])
 
 
@@ -144,8 +148,15 @@ class INatWindowTests(WindowCase):
             {i: GOOD for i in range(1, 5)}, *(observation(i, its(i)) for i in range(1, 5)), count=2
         )
         self.until(lambda: self.settled(window))
-        self.assertEqual({w[1] for w in self.inat.writes}, {4, 3})
-        self.assertEqual(self.seen.asked, [4, 3])
+        self.assertEqual(len(self.inat.writes), 2)
+        # The rest were prepared meanwhile, and wait without being posted.
+        self.until(lambda: not window.working)
+        self.assertEqual((len(window.ready), len(self.inat.writes)), (2, 2))
+        self.assertIsNone(self.store.get("inat", LOGIN, window.ready[0].obs_id))
+        window._toggle_run()
+        self.until(lambda: self.settled(window))
+        self.assertEqual({w[1] for w in self.inat.writes}, {1, 2, 3, 4})
+        self.assertEqual(sorted(self.seen.asked), [1, 2, 3, 4])
 
     def test_the_cutoff_holds_back(self):
         window = self.start({1: GOOD}, observation(1, its(1)), cutoff=99)
@@ -222,13 +233,16 @@ class INatWindowTests(WindowCase):
             {i: GOOD for i in range(1, 6)}, *(observation(i, its(i)) for i in range(1, 6))
         )
         self.until(lambda: window.auto_done >= 1)
-        window._item_clicked(window.items[5])
+        first = next(iter(window.items))
+        window._item_clicked(window.items[first])
         done = window.auto_done
-        self.until(lambda: not window.working)
+        # The workers go on, but nothing more is posted.
+        self.until(lambda: not window.working and window.posting is None)
         for _ in range(20):
             self.app.processEvents()
-        self.assertEqual((window.auto_done, window.current.obs_id), (done, 5))
-        self.assertIsNotNone(window.held)
+        self.assertEqual((window.auto_done, window.current.obs_id), (done, first))
+        self.assertEqual(len(window.ready), 5 - done)
+        self.assertEqual(len(self.inat.writes), done)
         window._toggle_run()
         self.until(lambda: self.settled(window))
         self.assertEqual(len(self.inat.writes), 5)
@@ -243,7 +257,7 @@ class INatWindowTests(WindowCase):
         second = self.build("inat", site, self.seen)
         self.assertEqual((second.review_list.count(), second.done_list.count()), (1, 1))
         self.until(lambda: self.settled(second))
-        self.assertEqual(self.seen.asked, [2, 1, 3])
+        self.assertEqual(sorted(self.seen.asked), [1, 2, 3])
         # The one left for review opens again without asking Vision.
         self.until(lambda: second.current is second.entries[2] and second.current.prepared is not None)
         second._skip()
@@ -254,6 +268,65 @@ class INatWindowTests(WindowCase):
         second._apply(second.entries[1], WRONG)
         self.until(lambda: self.settled(second))
         self.assertEqual(self.inat.mine(1), [("Amanita pantherina", True)])
+
+    def test_the_next_one_is_ready_but_waits_for_the_one_on_screen(self):
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        window = self.start({i: GOOD for i in (1, 2, 3)}, *(observation(i, its(i)) for i in (1, 2, 3)))
+        self.inat.gate = gate
+        self.until(lambda: window.posting is not None and len(window.ready) == 2)
+        shown = window.current
+        for _ in range(30):
+            self.app.processEvents()
+        self.assertIs(window.current, shown)
+        self.assertEqual((window.auto_done, self.inat.writes), (1, []))
+        gate.set()
+        self.until(lambda: self.settled(window))
+        self.assertEqual(len(self.inat.writes), 3)
+
+    def test_a_refused_id_stops_the_run_until_the_user_acts(self):
+        window = self.start({i: GOOD for i in (1, 2, 3)}, *(observation(i, its(i)) for i in (1, 2, 3)))
+        self.inat.refuse_posts = True
+        self.until(lambda: window.problems)
+        window._chime.assert_called_with(alarm=True)
+        self.until(lambda: not window.working)
+        for _ in range(30):
+            self.app.processEvents()
+        failed = window.current
+        self.assertTrue(window.paused and window.alert_box.isVisibleTo(window))
+        self.assertIn("HTTP 422", window.alert_text.text())
+        self.assertEqual((len(window.ready), window.auto_done), (2, 0))
+        # Trying again fails again, and still nothing else is posted.
+        window._try_again()
+        self.until(lambda: window.problems)
+        self.assertIs(window.current, failed)
+        self.inat.refuse_posts = False
+        window._try_again()
+        self.until(lambda: self.settled(window))
+        self.assertEqual((len(self.inat.writes), window.auto_done), (3, 3))
+        self.assertFalse(window.alert_box.isVisibleTo(window))
+
+    def test_leaving_a_refused_id_goes_on_with_the_next(self):
+        window = self.start({i: GOOD for i in (1, 2)}, *(observation(i, its(i)) for i in (1, 2)))
+        self.inat.refuse_posts = True
+        self.until(lambda: window.problems)
+        failed = window.current
+        self.inat.refuse_posts = False
+        window._leave()
+        self.until(lambda: self.settled(window))
+        self.assertEqual(len(self.inat.writes), 1)
+        self.assertEqual(failed.status, status.NEEDS_REVIEW)
+
+    def test_preparing_can_stop_while_posting_goes_on(self):
+        spent = MycomapVisionError("Allowance used up", status_code=429, code="quota_exceeded")
+        window = self.start({3: GOOD, 2: spent, 1: spent}, *(observation(i, its(i)) for i in (1, 2, 3)))
+        self.until(lambda: window.paused and not window.working)
+        self.assertEqual([w[1] for w in self.inat.writes], [3])
+        self.assertIn("Allowance", window.activity.text())
+        self.seen.answers.update({1: GOOD, 2: GOOD})
+        window._toggle_run()
+        self.until(lambda: self.settled(window))
+        self.assertEqual(len(self.inat.writes), 3)
 
     def test_signing_out_stops_the_run(self):
         window = self.start({1: GOOD}, observation(1, its(1)))
@@ -287,12 +360,13 @@ class LinkedWindowTests(WindowCase):
 
     NAMES = [mo_name(20, "Amanita muscaria"), mo_name(21, "Amanita pantherina")]
 
-    def start(self, source, there=GOOD, *, names=None):
+    def start(self, source, there=GOOD, *, names=None, refuse=None, wait=True):
         self.inat = FakeINat(link_to_mo(observation(500, its(1)), 55))
         self.mo = FakeMO(
             mo_observation(55, [{"id": 1, "bases": its(1)}], external_links=link_to_inat(500)),
             names=self.NAMES if names is None else names,
         )
+        self.mo.refuse = refuse
         self.manager = IdentifyActionManager(
             self.inat, self.db, lambda: SimpleNamespace(api_token="jwt", login=LOGIN)
         )
@@ -302,12 +376,14 @@ class LinkedWindowTests(WindowCase):
         self.seen = FakeVision({500: GOOD if on_inat else there, 55: there if on_inat else GOOD})
         window = self.build(source, *((inat,) if on_inat else (mo,)), self.seen, other=mo if on_inat else inat)
         window.namer = MONamer(self.mo, 7, "key")
-        self.until(lambda: self.settled(window))
+        if wait:
+            self.until(lambda: self.settled(window))
         return window
 
     def settled(self, window):
         everything = [*window.entries.values(), *window.mirrors.values()]
-        return not window.automatic and not window._jobs and not any(e.busy for e in everything)
+        done = not window.automatic or window.problems
+        return done and not window._jobs and not any(e.busy for e in everything)
 
     def mo_names(self):
         return [n["name"]["name"] for n in self.mo.observations_by_id[55]["namings"]]
@@ -337,6 +413,30 @@ class LinkedWindowTests(WindowCase):
         self.until(lambda: self.settled(window))
         self.assertEqual(self.inat.mine(500), [("Amanita pantherina", True)])
         self.assertEqual([w[0] for w in self.inat.writes], ["identify", "delete", "identify"])
+
+    def test_both_sites_are_posted_to_at_the_same_time(self):
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        with mock.patch.object(FakeINat, "create_identification_v2", autospec=True) as post:
+            post.side_effect = lambda *a, **k: gate.wait(10) and ORIGINAL_POST(*a, **k)
+            window = self.start("inat", wait=False)
+            self.until(lambda: self.mo.writes)  # while iNaturalist hasn't answered
+            self.assertEqual(self.inat.writes, [])
+            self.assertIsNotNone(window.posting)
+            gate.set()
+            self.until(lambda: self.settled(window))
+        self.assertEqual(self.inat.mine(500), [("Amanita muscaria", True)])
+
+    def test_a_refusal_there_is_an_alert_here(self):
+        window = self.start("inat", refuse=MOAPIError("namings", 500, "Mushroom Observer is down"))
+        self.assertEqual(self.inat.mine(500), [("Amanita muscaria", True)])
+        self.assertIn("Mushroom Observer #55: Mushroom Observer is down", window.alert_text.text())
+        self.assertTrue(window.problems and window.paused)
+        self.mo.refuse = None
+        window._try_again()
+        self.until(lambda: self.settled(window) and not window.automatic)
+        self.assertEqual(self.mo_names(), ["Amanita muscaria"])
+        self.assertEqual(len(self.inat.writes), 1)
 
     def test_a_different_fungus_there_is_left_alone(self):
         window = self.start("inat", vision(("Russula emetica", 0.9)))

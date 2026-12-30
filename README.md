@@ -452,9 +452,9 @@ iNaturalist, or a sequence on Mushroom Observer. For each one it
 
 When both give the same name and the score reaches your cutoff (85 unless you change
 it), **it posts the identification without asking and without a comment**. The photos,
-the score with its reasons, and everyone's IDs and comments stay on screen while the
-next observation is prepared, so that is your time to object. Observations below the
-cutoff are set aside. After the number of automatic IDs you chose, a sound plays and the
+the score with its reasons, and everyone's IDs and comments are on screen while the ID is
+being posted, and the next observation appears once the site has confirmed it, so that is
+your time to object. Observations below the cutoff are set aside. After the number of automatic IDs you chose, a sound plays and the
 ones set aside come up for you to decide.
 
 | Key | Action |
@@ -466,6 +466,7 @@ ones set aside come up for you to decide.
 | `Del` | Delete your ID |
 | `O` | Open the observation in the browser |
 | `L` | Post the ID on the linked record of the other site, when it wasn't done automatically |
+| `R` / `Esc` | After an ID couldn't be posted: try again / leave it |
 | `←` / `→` | Previous / next photo |
 
 Click an entry on the left to go back to it. The run pauses while you look and goes on
@@ -473,9 +474,19 @@ when you have corrected it or press `Space`; nothing is posted unseen. Correctin
 less than 24 hours old **deletes** it and posts the new one, so the mistake leaves no
 trace. An older one is superseded and shows as withdrawn.
 
+**Working ahead.** Up to ten observations are prepared in the background, three at a time:
+barcode, Vision, linked record, score and photos. That goes on while you review, pause or
+correct something, but nothing is ever posted from the background: only the observation on
+screen is identified. Working ahead uses your Vision allowance early, not more of it, as
+the answers are kept. While no run is going, at most 20 more are prepared.
+
+**When an ID can't be posted**, the run stops with an alarm and shows the observation with
+a red bar that says what went wrong. `R` tries again, `Esc` leaves it on the review list
+and goes on, and any other choice (another name, skip) settles it too.
+
 **Linked records.** When an iNaturalist observation has a `Mushroom Observer URL`
 field, or a Mushroom Observer record has an iNaturalist link, the same ID is made there
-too, on Mushroom Observer with an “I'd Call It That” vote. A link can be wrong, so Vision
+at the same time, on Mushroom Observer with an “I'd Call It That” vote. A link can be wrong, so Vision
 looks at that record's own photos first, and they appear after the observation's own to
 compare. If Vision sees a different fungus there, if the dates are more than a day apart,
 or if you called it something else there, the observation waits for you. Accepting it then
@@ -530,8 +541,9 @@ kept). They are refreshed weekly in the background. On Windows, install BLAST+ f
 
 **Mushroom Observer** needs your username and an API key. The app votes “I'd Call It
 That” for the name, proposing it first if nobody has, and gives the barcode and Vision
-under “Used references”. Mushroom Observer asks for five seconds between requests, so
-each observation takes a while.
+under “Used references”. Mushroom Observer asks for five seconds between requests. Records
+are therefore read many at a time, and an ID never waits behind a background read, but
+posting there can still take several seconds.
 
 ### Visual Bulk Identify
 

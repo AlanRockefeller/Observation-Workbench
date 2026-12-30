@@ -1,6 +1,7 @@
 """Finding, preparing and remembering observations for DNA + Vision ID."""
 
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -94,6 +95,29 @@ class INatEngineTests(EngineCase):
         engine = self.engine(site, FakeVision({1: GOOD}))
         self.assertEqual([p.obs_id for p in self.drain(engine)], [1])
         self.assertEqual(self.store.known_ids("inat", "someone else", [1, 2]), set())
+
+    def test_several_workers_share_the_walk(self):
+        ids = range(1, 41)
+        engine = self.engine(self.site(*(observation(i, its(i)) for i in ids)), FakeVision({i: GOOD for i in ids}))
+        found, lock = [], threading.Lock()
+
+        def work():
+            while (prepared := engine.next(running)) is not None:
+                with lock:
+                    found.append(prepared.obs_id)
+
+        workers = [threading.Thread(target=work) for _ in range(4)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join(30)
+        self.assertEqual(sorted(found), list(ids))
+        self.assertIsNone(engine.next(running))
+        self.inat.observations[99] = observation(99, its(99))
+        engine.vision.answers[99] = GOOD
+        self.assertIsNone(engine.next(running))
+        engine.restart()
+        self.assertEqual(engine.next(running).obs_id, 99)
 
     def test_your_own_matching_id_is_passed_over_without_vision(self):
         mine = observation(1, its(1), identifications=[ident(LOGIN, MUSCARIA)])
@@ -210,6 +234,16 @@ class MOEngineTests(EngineCase):
             self.assertEqual((prepared.linked.same, prepared.assessment.automatic(85)), (same, same))
             self.assertEqual(prepared.linked.target.taxon_id, MUSCARIA["id"])
 
+    def test_linked_records_are_read_together(self):
+        ids = range(1, 11)
+        mo = FakeMO(*(mo_observation(100 + i, []) for i in ids), names=self.NAMES)
+        other = MOSite(mo, LOGIN, 7, store=self.store, genbank=FakeGenBank())
+        inat = FakeINat(*(link_to_mo(observation(i, its(i)), 100 + i) for i in ids))
+        seen = FakeVision({i: GOOD for i in (*ids, *(100 + i for i in ids))})
+        found = self.drain(self.engine(INatSite(inat, LOGIN, lambda: "jwt"), seen, other=other))
+        self.assertEqual([p.linked.subject.obs_id for p in found], [110 - i for i in range(10)])
+        self.assertEqual(mo.reads, 1)
+
     def test_only_a_real_link_counts(self):
         several = mo_observation(1, [{"id": 1, "bases": its(1)}], external_links=[*link_to_inat(500), *link_to_inat(501)])
         notes = mo_observation(2, [{"id": 2, "bases": its(2)}], notes="like https://www.inaturalist.org/observations/500")
@@ -272,6 +306,14 @@ class MONamerTests(unittest.TestCase):
         self.mo.locked.add(ref["naming_id"])
         self.assertIn("kept", self.namer.remove(1, ref, recent=True, cancelled=running))
         self.assertEqual(self.mo.observations_by_id[1]["votes"], [])
+
+    def test_a_plain_answer_needs_no_further_reading(self):
+        snapshot = self.mo.observation(1, running)["results"][0]
+        reads = self.mo.reads
+        ref = self.apply(snapshot=snapshot)
+        self.namer.remove(1, ref, recent=True, cancelled=running)
+        self.assertEqual(self.mo.reads, reads)
+        self.assertEqual(len(self.mo.writes), 2)
 
     def test_a_lost_answer_is_settled_by_reading(self):
         self.mo.drop_answer = True

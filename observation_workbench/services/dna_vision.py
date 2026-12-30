@@ -105,6 +105,10 @@ class Subject:
     # Names people or MycoMap wrote in the observation's name fields.
     field_names: tuple[str, ...] = ()
     contested: bool = False  # "ID Update Needed" is Yes
+    # Mushroom Observer's own record, and when it was read (time.monotonic), so that
+    # posting needn't read it again seconds later.
+    snapshot: Mapping[str, Any] | None = field(default=None, repr=False, compare=False)
+    read_at: float = 0.0
 
     @property
     def my_identifications(self) -> tuple[Remark, ...]:
