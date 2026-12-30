@@ -1512,6 +1512,7 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             log.exception("DNA linking subsystem unavailable")
             self._dna_linking_error = str(exc)
+        self._dna_vision_store = None  # opened with the first DNA + Vision ID window
         # Read-only, so it has no database of its own and cannot fail to open.
         self._dna_vote_review = DNAVoteReviewController(
             self._client, self._settings, lambda: self._auth_state.login,
@@ -1907,6 +1908,13 @@ class MainWindow(QMainWindow):
         act_visual_bulk.triggered.connect(self._start_visual_bulk_id)
         action_menu.addAction(act_visual_bulk)
         action_menu.addAction("MycoMap Vision Bulk Identify…", self._start_vision_bulk_id)
+        act_dna_vision = QAction("DNA + Vision ID…", self)
+        act_dna_vision.setToolTip(
+            "Identify DNA-barcoded observations on iNaturalist or Mushroom Observer "
+            "where the barcode and MycoMap Vision agree, while you watch"
+        )
+        act_dna_vision.triggered.connect(self._start_dna_vision)
+        action_menu.addAction(act_dna_vision)
         action_menu.addSeparator()
         act_dna_vote_review = QAction("Review DNA-contested identifications…", self)
         act_dna_vote_review.setToolTip(
@@ -2125,6 +2133,16 @@ class MainWindow(QMainWindow):
                 "Action → MycoMap Vision Bulk Identify…",
                 "Needs sign-in + Vision token",
                 self._start_vision_bulk_id,
+            ),
+            WelcomeFeature(
+                "DNA + Vision ID",
+                "Let two witnesses agree: when an observation’s ITS barcode and "
+                "MycoMap Vision’s reading of its photos give the same name, it is "
+                "identified while you watch. Doubtful ones wait for you. Works on "
+                "iNaturalist and Mushroom Observer.",
+                "Action → DNA + Vision ID…",
+                "Needs sign-in + Vision token",
+                self._start_dna_vision,
             ),
             WelcomeFeature(
                 "Agree to DNA-backed IDs",
@@ -5641,6 +5659,70 @@ class MainWindow(QMainWindow):
             lambda *_args, w=window: self._visual_bulk_windows.discard(w)
         )
         window.showMaximized()
+
+    def _start_dna_vision(self) -> None:
+        from observation_workbench.services.dna_vision import SOURCE_INAT
+        from observation_workbench.services.dna_vision_store import DNAVisionStore
+        from observation_workbench.ui.dna_vision_dialogs import DNAVisionSetupDialog
+        from observation_workbench.ui.dna_vision_window import SESSION_KEY, DNAVisionWindow
+
+        for existing in self._visual_bulk_windows:
+            if existing.session_key == SESSION_KEY:
+                existing.raise_()
+                existing.activateWindow()
+                return
+        # Mushroom Observer needs no iNaturalist sign-in, so ask only once the
+        # user has picked a site.
+        if self._dna_vision_store is None:
+            try:
+                self._dna_vision_store = DNAVisionStore()
+            except Exception as exc:
+                log.exception("DNA + Vision ID database unavailable")
+                QMessageBox.critical(
+                    self, "DNA + Vision ID", f"The reviewed list couldn’t be opened: {exc}"
+                )
+                return
+        login = self._auth_state.login if self._auth_state.is_authenticated else ""
+        dialog = DNAVisionSetupDialog(
+            self._settings,
+            self._dna_vision_store,
+            login=login,
+            mo_user_id=self._known_mo_user_id(),
+            parent=self,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        config = dialog.config()
+        if config.source == SOURCE_INAT and not self._require_auth():
+            return
+        window = DNAVisionWindow(
+            config,
+            login=self._auth_state.login,
+            settings=self._settings,
+            client=self._client,
+            cache=self._disk_cache,
+            store=self._dna_vision_store,
+            manager=self._identify_actions,
+            read_token=self._current_identify_read_token,
+            pending=self._open_pending_identify_actions,
+        )
+        self._visual_bulk_windows.add(window)
+        window.destroyed.connect(
+            lambda *_args, w=window: self._visual_bulk_windows.discard(w)
+        )
+        window.showMaximized()
+
+    def _known_mo_user_id(self) -> int:
+        """The account whose saved Mushroom Observer key can be offered, or 0."""
+        login = self._settings.reconciliation_last_mo_login.casefold()
+        state = self._settings.dna_vision_state
+        if login and str(state.get("mo_user_login") or "").casefold() == login:
+            return int(state.get("mo_user_id") or 0)
+        if login and self._reconciliation is not None:
+            for profile in self._reconciliation.db.profiles():
+                if profile.mo_login.casefold() == login:
+                    return int(profile.mo_user_id)
+        return 0
 
     def _start_visual_bulk_id(self) -> None:
         """Open the Visual Bulk Identify setup, then its maximized grid window."""

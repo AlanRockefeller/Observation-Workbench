@@ -530,6 +530,106 @@ class MOClient:
         ]
         return {"results": matched, "total_results": len(matched)}
 
+    def sequences_page(
+        self,
+        page: int,
+        cancelled: Callable[[], bool],
+        *,
+        observer: str = "",
+    ) -> dict[str, Any]:
+        """Read one page of every sequence on MO, oldest first, bases included.
+
+        ``detail=low`` keeps ``locus``, ``bases`` and ``observation_id`` and
+        returns 1000 rows a page instead of 100. No ``locus`` filter: the locus
+        is free text, so an ITS sequence can carry any label.
+        """
+        params: dict[str, Any] = {"detail": "low", "page": max(1, int(page))}
+        if observer.strip():
+            params["observer"] = observer.strip()
+        return self._get("sequences", params, cancelled)
+
+    def names_matching(
+        self, name: str, cancelled: Callable[[], bool]
+    ) -> list[dict[str, Any]]:
+        """Return MO's records for one exact scientific name, or none.
+
+        MO answers an unknown name with a FATAL error at HTTP 200; that is a
+        normal negative answer here, not a failure (see resolve_user).
+        """
+        wanted = name.strip()
+        if not wanted:
+            return []
+        try:
+            payload = self._get("names", {"name": wanted, "detail": "low"}, cancelled)
+        except MOAPIError as exc:
+            if exc.error_code in {"objectnotfoundbystring", "namedoesntparse"}:
+                return []
+            raise
+        return _results(payload)
+
+    def namings_for(
+        self, observation_id: int, cancelled: Callable[[], bool]
+    ) -> list[dict[str, Any]]:
+        """Read an observation's proposed names with their dates, which the
+        observation's own record leaves out."""
+        return _results(
+            self._get(
+                "namings",
+                {"observation": int(observation_id), "detail": "high"},
+                cancelled,
+            )
+        )
+
+    def create_naming(
+        self,
+        api_key: str,
+        observation_id: int,
+        name_id: int,
+        cancelled: Callable[[], bool],
+        *,
+        vote: float,
+        references: str,
+    ) -> dict[str, Any]:
+        """Propose a name with a vote. ``references`` is MO's "Used references"
+        reason; without any reason MO records "Recognized by sight"."""
+        return self._write(
+            "POST",
+            "namings",
+            {
+                "api_key": api_key,
+                "observation": int(observation_id),
+                "name": int(name_id),
+                "vote": vote,
+                "reason_2": references,
+            },
+            cancelled,
+        )
+
+    def vote_on_naming(
+        self,
+        api_key: str,
+        naming_id: int,
+        vote: float,
+        cancelled: Callable[[], bool],
+    ) -> dict[str, Any]:
+        """Set this account's vote on a naming; 0 removes the vote."""
+        return self._write(
+            "PATCH",
+            "namings",
+            {"api_key": api_key, "id": int(naming_id), "set_vote": vote},
+            cancelled,
+        )
+
+    def delete_naming(
+        self, api_key: str, naming_id: int, cancelled: Callable[[], bool]
+    ) -> dict[str, Any]:
+        return self._write(
+            "DELETE",
+            "namings",
+            {"api_key": api_key, "id": int(naming_id)},
+            cancelled,
+        )
+
     def external_sites(self, cancelled: Callable[[], bool]) -> dict[str, Any]:
         return self._get("external_sites", {"detail": "low"}, cancelled)
 

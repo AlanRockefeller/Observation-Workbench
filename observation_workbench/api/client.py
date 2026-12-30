@@ -1361,6 +1361,20 @@ class INatClient:
             "PUT", f"/identifications/{identification_uuid}", api_token, json=payload
         )
 
+    def delete_identification_v2(
+        self,
+        api_token: str,
+        identification_uuid: str,
+    ) -> V2Response:
+        """Delete one of the account's identifications for good.
+
+        Unlike :meth:`withdraw_identification_v2` nothing stays on the
+        observation: API v2's DELETE destroys the record.
+        """
+        return self._request_v2_auth(
+            "DELETE", f"/identifications/{identification_uuid}", api_token
+        )
+
     def create_comment_v2(
         self,
         api_token: str,

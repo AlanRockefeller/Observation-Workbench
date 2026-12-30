@@ -1,0 +1,250 @@
+"""Finding, preparing and remembering observations for DNA + Vision ID."""
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from dna_vision_fakes import (
+    LOGIN,
+    MUSCARIA,
+    PANTHERINA,
+    FakeINat,
+    FakeMO,
+    FakeVision,
+    comment,
+    dna,
+    ident,
+    its,
+    lsu,
+    mo_name,
+    mo_observation,
+    observation,
+    vision,
+)
+
+from observation_workbench.api.mycomap_vision import MycomapVisionError
+from observation_workbench.services import dna_vision_store as status
+from observation_workbench.services.dna_vision_engine import (
+    DNAVisionEngine,
+    EngineBlocked,
+    EngineEvents,
+    INatSite,
+    MONamer,
+    MOSite,
+    MOWriteUncertain,
+)
+from observation_workbench.services.dna_vision_store import DNAVisionStore
+
+GOOD = vision(("Amanita muscaria", 0.8))
+
+
+def running():
+    return False
+
+
+class EngineCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.store = DNAVisionStore(Path(tmp.name) / "dna_vision.db")
+        self.addCleanup(self.store.close)
+        self.passed = []
+        self.lookups = []
+
+    def engine(self, site, seen, answer=None):
+        def lookup(bases, exclude):
+            self.lookups.append((bases, tuple(exclude)))
+            return dict(answer(bases) if callable(answer) else answer or dna())
+
+        return DNAVisionEngine(
+            site, self.store, lambda: "token", vision=seen, lookup=lookup,
+            events=EngineEvents(passed_over=lambda *args: self.passed.append(args)),
+        )
+
+    def drain(self, engine):
+        found = []
+        while (prepared := engine.next(running)) is not None:
+            found.append(prepared)
+        return found
+
+
+class INatEngineTests(EngineCase):
+    def site(self, *observations):
+        self.inat = FakeINat(*observations)
+        return INatSite(self.inat, LOGIN, lambda: "jwt")
+
+    def test_newest_first_and_never_vision_twice(self):
+        site = self.site(*(observation(i, its(i)) for i in (1, 2, 3)))
+        seen = FakeVision({i: GOOD for i in (1, 2, 3)})
+        found = self.drain(self.engine(site, seen))
+        self.assertEqual([p.obs_id for p in found], [3, 2, 1])
+        self.assertEqual(found[0].target.taxon_id, MUSCARIA["id"])
+        self.assertTrue(found[0].assessment.automatic(85))
+        # Nothing was marked reviewed, so another run finds them, without asking Vision.
+        self.assertEqual(len(self.drain(self.engine(site, seen))), 3)
+        self.assertEqual(seen.asked, [3, 2, 1])
+
+    def test_the_reviewed_list_is_permanent_and_per_account(self):
+        site = self.site(observation(1, its(1)), observation(2, its(2)))
+        self.store.save("inat", "ME", 2, status=status.SKIPPED)
+        self.store.save("mo", LOGIN, 1, status=status.SKIPPED)  # the other site's list
+        engine = self.engine(site, FakeVision({1: GOOD}))
+        self.assertEqual([p.obs_id for p in self.drain(engine)], [1])
+        self.assertEqual(self.store.known_ids("inat", "someone else", [1, 2]), set())
+
+    def test_your_own_matching_id_is_passed_over_without_vision(self):
+        mine = observation(1, its(1), identifications=[ident(LOGIN, MUSCARIA)])
+        seen = FakeVision({})
+        self.assertEqual(self.drain(self.engine(self.site(mine), seen)), [])
+        self.assertEqual((seen.asked, self.passed[0][1]), ([], status.ALREADY))
+        self.assertEqual(self.store.get("inat", LOGIN, 1).status, status.ALREADY)
+
+    def test_your_other_id_goes_to_review(self):
+        mine = observation(1, its(1), identifications=[ident(LOGIN, PANTHERINA)])
+        (prepared,) = self.drain(self.engine(self.site(mine), FakeVision({1: GOOD})))
+        self.assertFalse(prepared.assessment.automatic(1))
+
+    def test_a_sequence_that_is_not_its_costs_no_vision(self):
+        none = {"status": "none", "others": []}
+        site = self.site(observation(1, lsu(1)), observation(2, "see GenBank"))
+        seen = FakeVision({})
+        self.assertEqual(self.drain(self.engine(site, seen, none)), [])
+        self.assertEqual({p[1] for p in self.passed}, {status.NOT_ITS})
+
+    def test_the_find_cannot_confirm_itself(self):
+        linked = observation(1, its(1))
+        linked["ofvs"].append({"name": "Mushroom Observer URL", "value": "https://mushroomobserver.org/obs/55"})
+        self.drain(self.engine(self.site(linked), FakeVision({1: GOOD})))
+        self.assertEqual(set(self.lookups[0][1]), {"inat:1", "mo:55"})
+
+    def test_a_kept_answer_is_free(self):
+        seen = FakeVision({}, kept={1: GOOD})
+        self.assertEqual(len(self.drain(self.engine(self.site(observation(1, its(1))), seen))), 1)
+        self.assertEqual(seen.asked, [])
+
+    def test_an_exhausted_allowance_stops_and_loses_nothing(self):
+        spent = MycomapVisionError("Allowance used up", status_code=429, code="quota_exceeded")
+        seen = FakeVision({1: spent})
+        engine = self.engine(self.site(observation(1, its(1))), seen)
+        with self.assertRaises(EngineBlocked):
+            engine.next(running)
+        seen.answers[1] = GOOD
+        self.assertEqual(engine.next(running).obs_id, 1)
+
+    def test_one_failure_is_passed_over_and_left_for_another_run(self):
+        seen = FakeVision({2: MycomapVisionError("Timed out"), 1: GOOD})
+        engine = self.engine(self.site(observation(1, its(1)), observation(2, its(2))), seen)
+        self.assertEqual([p.obs_id for p in self.drain(engine)], [1])
+        self.assertEqual(self.passed[0][:2], (2, "failed"))
+        self.assertIsNone(self.store.get("inat", LOGIN, 2))
+
+    def test_reopening_reads_new_comments_but_not_vision(self):
+        site = self.site(observation(1, its(1)))
+        seen = FakeVision({1: GOOD})
+        engine = self.engine(site, seen)
+        (prepared,) = self.drain(engine)
+        self.store.save("inat", LOGIN, 1, status=status.NEEDS_REVIEW, evidence=prepared.evidence())
+        self.inat.observations[1]["comments"].append(comment("ann", "This sequence is contaminated"))
+        again = engine.reopen(self.store.get("inat", LOGIN, 1), running)
+        self.assertLess(again.assessment.score, prepared.assessment.score)
+        self.assertEqual(seen.asked, [1])
+
+
+class MOEngineTests(EngineCase):
+    NAMES = [mo_name(20, "Amanita muscaria"), mo_name(21, "Amanita pantherina")]
+
+    def site(self, *observations):
+        self.mo = FakeMO(*observations, names=self.NAMES)
+        return MOSite(self.mo, LOGIN, 7)
+
+    def test_only_its_sequences_whatever_their_label(self):
+        site = self.site(
+            mo_observation(1, [{"id": 1, "locus": "LSU", "bases": lsu(1)}]),
+            mo_observation(2, [
+                {"id": 2, "locus": "MyLabel 42", "bases": ">x\n" + its(2)},
+                {"id": 3, "locus": "tef1", "bases": lsu(3)},
+            ]),
+            mo_observation(3, [{"id": 4, "locus": "ITS", "accession": "OK123456"}]),
+        )
+        (prepared,) = self.drain(self.engine(site, FakeVision({2: GOOD})))
+        self.assertEqual((prepared.obs_id, prepared.target.taxon_id), (2, 20))
+        self.assertEqual([bases for bases, _x in self.lookups], [its(2)])
+        self.assertTrue(prepared.subject.photos[0].urls[0][1].endswith("/images/1280/20.jpg"))
+
+    def test_two_its_sequences_that_disagree(self):
+        site = self.site(mo_observation(1, [{"id": 1, "bases": its(1)}, {"id": 2, "bases": its(2)}]))
+
+        def answer(bases):
+            return dna() if bases == its(1) else dna("Russula emetica")
+
+        (prepared,) = self.drain(self.engine(site, FakeVision({1: GOOD}), answer))
+        self.assertFalse(prepared.assessment.automatic(1))
+
+    def test_my_vote_counts_as_my_id(self):
+        voted = mo_observation(
+            1, [{"id": 1, "bases": its(1)}],
+            namings=[{"id": 5, "name": self.NAMES[0], "owner": {"id": 99, "login_name": "ann"}, "confidence": 2}],
+            votes=[{"naming_id": 5, "confidence": 3, "owner": {"id": 7}}],
+        )
+        self.assertEqual(self.drain(self.engine(self.site(voted), FakeVision({}))), [])
+        self.assertEqual(self.passed[0][1], status.ALREADY)
+
+    def test_deprecated_and_missing_names(self):
+        site = self.site(mo_observation(1, [{"id": 1, "bases": its(1)}]))
+        subject = site.load([1], running)[1]
+        self.assertEqual(site.resolve("Amanita unheard", subject, running)[0], None)
+        self.mo.name_records.append(mo_name(30, "Amanita vetusta", deprecated=True))
+        self.assertIn("deprecated", site.resolve("Amanita vetusta", subject, running)[1])
+
+
+class MONamerTests(unittest.TestCase):
+    def setUp(self):
+        self.mo = FakeMO(mo_observation(1, []), names=[mo_name(20, "Amanita muscaria")])
+        self.namer = MONamer(self.mo, 7, "key")
+
+    def apply(self, **extra):
+        return self.namer.apply(1, 20, running, reason="DNA", **extra)
+
+    def test_propose_then_delete(self):
+        ref = self.apply()
+        self.assertTrue(ref["created"])
+        self.assertEqual(self.mo.writes, [("propose", 1, 20, 3.0, "DNA")])
+        self.assertEqual(self.namer.remove(1, ref, recent=True, cancelled=running), "")
+        self.assertEqual(self.mo.observations_by_id[1]["namings"], [])
+
+    def test_vote_for_someone_elses_proposal_and_restore(self):
+        obs = self.mo.observations_by_id[1]
+        obs["namings"] = [{"id": 5, "name": mo_name(20, "Amanita muscaria"), "owner": {"id": 99}, "confidence": 1}]
+        obs["votes"] = [{"naming_id": 5, "confidence": 1, "owner": {"id": 7}}]
+        ref = self.apply()
+        self.assertEqual((ref["created"], ref["previous_vote"]), (False, 1.0))
+        self.namer.remove(1, ref, recent=True, cancelled=running)
+        self.assertEqual(self.mo.writes, [("vote", 1, 5, 3.0), ("vote", 1, 5, 1.0)])
+
+    def test_a_name_others_like_keeps_only_their_votes(self):
+        ref = self.apply()
+        self.mo.locked.add(ref["naming_id"])
+        self.assertIn("kept", self.namer.remove(1, ref, recent=True, cancelled=running))
+        self.assertEqual(self.mo.observations_by_id[1]["votes"], [])
+
+    def test_a_lost_answer_is_settled_by_reading(self):
+        self.mo.drop_answer = True
+        self.assertTrue(self.apply()["created"])
+        self.assertEqual(len(self.mo.writes), 1)
+
+    def test_an_unconfirmed_write_is_never_repeated(self):
+        self.mo.create_naming = lambda *a, **k: {"results": []}
+        with self.assertRaises(MOWriteUncertain):
+            self.apply()
+
+    def test_automatic_naming_stops_if_you_named_it_meanwhile(self):
+        self.mo.observations_by_id[1]["namings"] = [
+            {"id": 6, "name": mo_name(21, "Amanita pantherina"), "owner": {"id": 7}, "confidence": 2}
+        ]
+        with self.assertRaises(RuntimeError):
+            self.apply(only_if_new=True)
+        self.assertEqual(self.mo.writes, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
