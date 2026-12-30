@@ -797,6 +797,36 @@ class LinkedWindowTests(WindowCase):
         self.until(lambda: self.settled(window))
         self.assertEqual(self.mo_names(), ["Amanita muscaria"])
 
+    def test_a_refused_correction_of_the_copy_can_be_asked_for_again(self):
+        window = self.start("mo")
+        self.until(lambda: self.settled(window))
+        entry = window.entries[55]
+        entry.mirror.posted_at -= 2 * 24 * 60 * 60  # too old to delete, so it is replaced
+        self.inat.refuse_posts = True
+        window._apply(entry, Target(21, "Amanita pantherina"))
+        self.until(lambda: window.problems and self.settled(window))
+        self.inat.refuse_posts = False
+        self.assertEqual(self.inat.mine(500), [("Amanita muscaria", True)])
+        window._apply(entry, Target(21, "Amanita pantherina"))
+        self.until(lambda: self.settled(window))
+        self.assertEqual(self.inat.mine(500)[-1], ("Amanita pantherina", True))
+
+    def test_a_failed_retry_keeps_track_of_an_unconfirmed_copy(self):
+        window = self.start("inat", wait=False)
+        create = self.mo.create_naming
+
+        def then_down(*args, **kwargs):
+            self.mo.down = self.mo.drop_answer = True
+            return create(*args, **kwargs)
+
+        self.mo.create_naming = then_down
+        self.until(lambda: window.problems and self.settled(window))
+        window._try_again()  # it can't even be read
+        self.until(lambda: window.problems and self.settled(window))
+        row = self.store.get("mo", LOGIN, 55)
+        self.assertEqual(row.status, status.LINKED)
+        self.assertTrue(row.write_ref["pending"]["created"])
+
     def test_a_different_fungus_there_is_left_alone(self):
         window = self.start("inat", vision(("Russula emetica", 0.9)))
         self.assertEqual((self.inat.writes, self.mo.writes), ([], []))

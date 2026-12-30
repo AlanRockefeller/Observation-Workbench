@@ -202,7 +202,7 @@ class _Entry:
     parent: _Entry | None = None
     mirror: _Entry | None = None
     ticket: int = 0  # the latest name lookup for a linked record
-    goal: str = ""  # the name a linked record is meant to have
+    goal: str = ""  # the name a linked record is getting, until that fails
     written: bool = False  # something was sent, so the record as read is out of date
     # Why the last write failed, and how to have another go.
     error: str = ""
@@ -1081,11 +1081,14 @@ class DNAVisionWindow(QMainWindow):
     def _save(self, entry: _Entry, **values: Any) -> None:
         """Also called from the worker that writes to Mushroom Observer."""
         if entry.parent is not None and "status" in values:
-            if values["status"] == status.NEEDS_REVIEW:
+            unsettled = values.get("write_ref", entry.write_ref or {}).get("pending")
+            if values["status"] == status.NEEDS_REVIEW and unsettled:
+                values["status"] = status.LINKED  # something may be there, so keep track
+            elif values["status"] == status.NEEDS_REVIEW:
                 # Nothing was posted there, so a run on that site may look at it.
                 self.store.forget_linked(entry.source, entry.account, entry.obs_id)
                 return
-            if values["status"] in (*status.POSTED, status.REMOVED):
+            elif values["status"] in (*status.POSTED, status.REMOVED):
                 if values["status"] == status.REMOVED:
                     values["name"] = ""
                 values["status"] = status.LINKED
@@ -1246,7 +1249,7 @@ class DNAVisionWindow(QMainWindow):
         if entry.parent is None and entry.automatic and entry.status == status.IDENTIFIED:
             self.auto_done = max(0, self.auto_done - 1)
         entry.automatic = False
-        entry.busy, entry.note, entry.then = "", why, None
+        entry.busy, entry.note, entry.then, entry.goal = "", why, None, ""
         old, entry.previous = entry.previous, None
         if old is not None:
             entry.note = f"still {old['name']}: {why}"
@@ -1296,6 +1299,8 @@ class DNAVisionWindow(QMainWindow):
         """The user gave up on it under Pending actions. It may have gone through."""
         then, entry.then = entry.then, None
         entry.busy, entry.note = "", note
+        if then is None:
+            entry.goal = ""
         self._place(entry)
         self._redraw(entry)
         if then is not None:
@@ -1305,7 +1310,7 @@ class DNAVisionWindow(QMainWindow):
         """Read the observation again to learn whether a write landed. Never resends."""
         if entry.checks >= _MAX_VERIFICATIONS:
             then = entry.then
-            entry.busy, entry.then = "", None
+            entry.busy, entry.then, entry.goal = "", None, ""
             entry.note = "couldn’t be confirmed; see Pending actions"
             self._place(entry)
             undoing = action_id == entry.undo_id
@@ -1544,7 +1549,7 @@ class DNAVisionWindow(QMainWindow):
 
     def _mo_undo_failed(self, entry: _Entry, exc: Exception) -> None:
         target = entry.then[0] if entry.then else None
-        entry.busy, entry.then, entry.note = "", None, str(exc)
+        entry.busy, entry.then, entry.note, entry.goal = "", None, str(exc), ""
         self._place(entry)
         self._redraw(entry)
         if not isinstance(exc, ReconciliationCancelled):
