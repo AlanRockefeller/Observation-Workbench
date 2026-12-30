@@ -558,6 +558,19 @@ class MOWindowTests(WindowCase):
         self.until(lambda: self.settled(again))
         self.assertEqual((self.names(), again.entries[1].status), ([], status.REMOVED))
 
+    def test_the_same_name_can_be_given_again_after_an_unconfirmed_removal(self):
+        window = self.start()
+        self.until(lambda: self.settled(window))
+        self.mo.drop_answer = self.mo.down = True
+        window._replace(window.entries[1], None)
+        self.until(lambda: window.problems)
+        self.mo.drop_answer = self.mo.down = False
+        self.assertEqual(self.names(), [])
+        window._apply(window.entries[1], Target(20, "Amanita muscaria"))
+        self.until(lambda: self.settled(window))
+        self.assertEqual(self.names(), ["Amanita muscaria"])
+        self.assertNotIn("removing", self.store.get("mo", LOGIN, 1).write_ref)
+
     def unconfirmed(self):
         """The name goes through, but neither the answer nor the check arrives."""
         window = self.start()
@@ -739,6 +752,19 @@ class LinkedWindowTests(WindowCase):
         self.until(lambda: self.settled(again))
         self.assertEqual((len(self.mo.writes), entry.mirror.is_posted), (1, True))
         self.assertTrue(entry.mirror.write_ref["created"])
+
+    def test_the_copy_can_be_given_again_after_an_unconfirmed_removal(self):
+        window = self.start("inat")
+        self.until(lambda: self.settled(window))
+        self.mo.drop_answer = self.mo.down = True
+        window._sync_linked(window.entries[500], "")
+        self.until(lambda: window.problems and self.settled(window))
+        self.mo.drop_answer = self.mo.down = False
+        self.assertEqual(self.mo_names(), [])
+        window._drop_problem(window.entries[500])
+        window._sync_linked(window.entries[500], "Amanita muscaria")
+        self.until(lambda: self.settled(window))
+        self.assertEqual(self.mo_names(), ["Amanita muscaria"])
 
     def test_a_different_fungus_there_is_left_alone(self):
         window = self.start("inat", vision(("Russula emetica", 0.9)))

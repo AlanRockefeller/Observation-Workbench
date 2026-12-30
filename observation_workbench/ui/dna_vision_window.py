@@ -615,6 +615,13 @@ class DNAVisionWindow(QMainWindow):
         pending = (entry.write_ref or {}).get("pending")
         return {"pending": pending} if pending else {}
 
+    @staticmethod
+    def _in_doubt(entry: _Entry) -> bool:
+        """Whether its name is on Mushroom Observer isn't known, so asking for the same
+        name again is a real request."""
+        removing = (entry.write_ref or {}).get("removing")
+        return not entry.on_inat and not entry.busy and bool(removing or entry.posted_at is None)
+
     def _unconfirmed(self, entry: _Entry) -> None:
         """It may or may not be on Mushroom Observer, so it is the user's to settle."""
         entry.status = status.NEEDS_REVIEW
@@ -1383,8 +1390,7 @@ class DNAVisionWindow(QMainWindow):
             self._place(entry)
             self._redraw(entry)
             return
-        unconfirmed = not entry.on_inat and entry.posted_at is None
-        if target is not None and target.taxon_id == entry.taxon_id and not unconfirmed:
+        if target is not None and target.taxon_id == entry.taxon_id and not self._in_doubt(entry):
             self.statusBar().showMessage(f"It is already identified as {entry.name}.", 8000)
             return
         if entry.on_inat:
@@ -1574,7 +1580,7 @@ class DNAVisionWindow(QMainWindow):
             if live:
                 self._replace(mirror, None)
             return
-        if live and same_name(mirror.goal or mirror.name, name):
+        if live and same_name(mirror.goal or mirror.name, name) and not self._in_doubt(mirror):
             return
         if mirror is None:
             holder = self.mirrors.get(entry.linked_id)
