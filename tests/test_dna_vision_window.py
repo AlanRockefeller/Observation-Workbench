@@ -529,14 +529,19 @@ class MOWindowTests(WindowCase):
         gate.set()
         window.writes.waitForDone(5000)
 
-    def test_a_refused_removal_leaves_the_record_as_it_was(self):
+    def test_a_refusal_after_a_lost_deletion_keeps_the_doubt(self):
         window = self.start()
         self.until(lambda: self.settled(window))
-        ref = self.store.get("mo", LOGIN, 1).write_ref
-        with mock.patch.object(self.mo, "delete_naming", side_effect=MOAPIError("namings", 401, "bad key")):
+        self.mo.drop_answer = self.mo.down = True  # the deletion goes through unseen
+        with mock.patch.object(self.mo, "vote_on_naming", side_effect=MOAPIError("namings", 401, "bad key")):
             window._replace(window.entries[1], None)
             self.until(lambda: window.problems)
-        self.assertEqual(self.store.get("mo", LOGIN, 1).write_ref, ref)
+        self.mo.drop_answer = self.mo.down = False
+        self.assertEqual(self.names(), [])
+        self.assertTrue(self.store.get("mo", LOGIN, 1).write_ref["removing"])
+        window._try_again()
+        self.until(lambda: self.settled(window))
+        self.assertEqual(self.store.get("mo", LOGIN, 1).status, status.REMOVED)
 
     def test_an_unconfirmed_removal_is_remembered(self):
         window = self.start()

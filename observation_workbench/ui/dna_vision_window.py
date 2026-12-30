@@ -1509,14 +1509,9 @@ class DNAVisionWindow(QMainWindow):
         self._redraw(entry)
 
         def work() -> str:
-            try:
-                left = self.namer.remove(entry.obs_id, ref, recent=recent, cancelled=self.cancelled.is_set)
-            except (MOWriteUncertain, ReconciliationCancelled):
-                raise  # still marked: it can be taken back again, there or not
-            except Exception:
-                entry.write_ref = ref
-                self._save(entry, write_ref=ref)
-                raise
+            # Any failure leaves the mark, as an earlier step may have gone through. It
+            # can be taken back again, whether or not it is still there.
+            left = self.namer.remove(entry.obs_id, ref, recent=recent, cancelled=self.cancelled.is_set)
             # Saved here so that closing the window can't leave the old name on record.
             replacing = bool(entry.then and entry.then[0] is not None)
             self._save(
