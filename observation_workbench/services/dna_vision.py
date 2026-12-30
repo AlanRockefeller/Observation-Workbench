@@ -10,7 +10,9 @@ A sequence can be a perfect match for a species and still be the wrong name for 
 observation (a swapped tube, a contaminant), which is what the photos catch. Every
 adjustment to the score is kept as a :class:`ScoreLine`, so the window can show why.
 
-``review_reasons`` hold an observation back for a person whatever its score is.
+The score only informs. An ID is automatic when Vision gives the barcode's name a chance
+of at least ``MIN_VISION``, first choice or not, and there are no ``review_reasons``:
+photos that could be the species the DNA names are good evidence that the DNA is right.
 """
 
 from __future__ import annotations
@@ -33,11 +35,11 @@ SOURCE_INAT = "inat"
 SOURCE_MO = "mo"
 SOURCE_LABELS = {SOURCE_INAT: "iNaturalist", SOURCE_MO: "Mushroom Observer"}
 
-DEFAULT_CUTOFF = 85
 DEFAULT_AUTO_COUNT = 25
 
 FULL_IDENTITY = 99.8  # below this the score goes down
 REVIEW_IDENTITY = 99.5  # below this a person decides
+MIN_VISION = 0.10  # Vision's chance for the barcode's name; below this a person decides
 SHORT_BARCODE = 300
 
 
@@ -141,12 +143,13 @@ class Assessment:
     review_reasons: tuple[str, ...] = ()
     dna_name: str = ""
     vision_name: str = ""
-    agrees: bool = False
+    agrees: bool = False  # Vision gives the barcode's name at least MIN_VISION
     flagged: frozenset[int] = frozenset()  # indexes into Subject.remarks
     linked_flagged: frozenset[int] = frozenset()  # the same for the linked record
 
-    def automatic(self, cutoff: int) -> bool:
-        return self.agrees and not self.review_reasons and self.score >= int(cutoff)
+    @property
+    def automatic(self) -> bool:
+        return self.agrees and not self.review_reasons
 
     def as_json(self) -> dict[str, Any]:
         return {
@@ -385,6 +388,8 @@ def same_fungus(name: str, vision: Mapping[str, Any], linked_vision: Mapping[str
     there = vision_top(linked_vision)
     if not there or gate_block_message(linked_vision):
         return False
+    if name and _read_photos(name, linked_vision)[0]:
+        return True
     return _binomial_key(there) in {
         _binomial_key(n) for n in (name, vision_top(vision)) if n
     }
@@ -393,7 +398,7 @@ def same_fungus(name: str, vision: Mapping[str, Any], linked_vision: Mapping[str
 def _read_photos(
     name: str, vision: Mapping[str, Any]
 ) -> tuple[bool, list[tuple[str, float]], str]:
-    """Whether Vision's first choice is ``name``, the score lines, and any objection."""
+    """Whether Vision finds ``name`` likely enough, the score lines, and any objection."""
     species = vision_names(vision, "species")
     top, confidence = species[0] if species else ("", 0.0)
     if blocked := gate_block_message(vision):
@@ -402,18 +407,23 @@ def _read_photos(
         (i for i, (n, _c) in enumerate(species) if _binomial_key(n) == _binomial_key(name)),
         None,
     )
-    if position == 0:
-        return True, [
-            ("Vision's first choice is the barcode's name", 100),
-            # Agreement by a hesitant witness is weak evidence.
-            (f"Vision is {confidence:.0%} sure of it", -40 * (1 - confidence)),
-        ], ""
-    objection = f"Vision's first choice is {top}, not {name}" if top else "Vision has no name for these photos"
     if position is not None:
         chance = species[position][1]
-        return False, [
+        likely = chance >= MIN_VISION
+        objection = "" if likely else (
+            f"Vision gives {name} only {chance:.1%}, below {MIN_VISION:.0%}"
+            + (f"; its first choice is {top}" if position else "")
+        )
+        if position == 0:
+            return likely, [
+                ("Vision's first choice is the barcode's name", 100),
+                # Agreement by a hesitant witness is weak evidence.
+                (f"Vision is {confidence:.0%} sure of it", -40 * (1 - confidence)),
+            ], objection
+        return likely, [
             (f"Vision lists the barcode's name #{position + 1} ({chance:.0%})", 45 + 25 * chance)
         ], objection
+    objection = f"Vision's first choice is {top}, and it doesn't list {name}" if top else "Vision has no name for these photos"
     genus = next((c for n, c in vision_names(vision, "genus") if n.casefold() == genus_of(name)), None)
     if genus is not None:
         return False, [(f"Vision agrees only on the genus ({genus:.0%})", 30 + 20 * genus)], objection
@@ -507,12 +517,14 @@ def assess(
         reasons.append("A comment questions the sequence")
     if discussion.other_names:
         add(f"Another name was proposed after the sequence ({discussion.examples[0]})", -35)
+        reasons.append(f"Another name was proposed after the sequence: {discussion.examples[0]}")
     if subject.contested:
         add("“ID Update Needed” is Yes", -40)
         reasons.append("The observation is marked “ID Update Needed”")
     different = [n for n in subject.field_names if name and _binomial_key(n) != _binomial_key(name)]
     if different:
         add(f"A name field on the observation says {different[0]}", -25)
+        reasons.append(f"A name field on the observation says {different[0]}")
     linked_flagged: frozenset[int] = frozenset()
     if linked is not None:
         # One doubt counts once, on whichever site it was raised.
@@ -537,14 +549,18 @@ def assess(
             if not discussion.trouble:
                 add(f"A comment {there} questions the sequence", -45)
             reasons.append(f"A comment {there} questions the sequence")
-        if other.other_names and not discussion.other_names:
-            add(f"Another name was proposed {there} ({other.examples[0]})", -35)
+        if other.other_names:
+            if not discussion.other_names:
+                add(f"Another name was proposed {there} ({other.examples[0]})", -35)
+            reasons.append(f"Another name was proposed {there}: {other.examples[0]}")
         if linked.contested and not subject.contested:
             add(f"“ID Update Needed” is Yes {there}", -40)
             reasons.append(f"“ID Update Needed” is Yes {there}")
         named = [n for n in linked.field_names if name and _binomial_key(n) != _binomial_key(name)]
-        if named and not different:
-            add(f"A name field {there} says {named[0]}", -25)
+        if named:
+            if not different:
+                add(f"A name field {there} says {named[0]}", -25)
+            reasons.append(f"A name field {there} says {named[0]}")
         if not _same_day(subject.observed_on, linked.observed_on):
             reasons.append(
                 f"The linked {SOURCE_LABELS[linked.source]} record has another date "

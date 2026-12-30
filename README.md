@@ -16,7 +16,7 @@ Use `./start.sh` from the repo root to launch it. That is the recommended entry 
 - Supervise bulk provisional-name agreements with pause, skip, and review controls
 - Work through an iNaturalist Identify query in a dedicated window with large photos
 - Bulk-disagree to a coarser taxon, or apply MycoMap's autovalidated sequence IDs
-- Identify DNA-barcoded observations where the barcode and MycoMap Vision agree, on iNaturalist or Mushroom Observer, while you watch
+- Identify DNA-barcoded observations where the barcode is a close match and MycoMap Vision finds its name likely, on iNaturalist or Mushroom Observer, while you watch
 - Edit the `Provisional Species Name` and `Species Name Override` observation fields in bulk
 - Discover and durably record DNA-barcode links between observations
 - Find DNA-barcoded observations whose identification votes deserve a second look
@@ -450,12 +450,14 @@ iNaturalist, or a sequence on Mushroom Observer. For each one it
 2. asks MycoMap Vision what the photos show, and
 3. scores from 0 to 100 how sure it is that the barcode's name belongs there.
 
-When both give the same name and the score reaches your cutoff (85 unless you change
-it), **it posts the identification without asking and without a comment**. The photos,
+When the barcode's name matches another specimen at 99.5% or better and Vision gives that
+name at least 10%, whether or not it is Vision's first choice, **it posts the
+identification without asking and without a comment**, unless something in the table below
+holds it back. The score is shown but doesn't decide. The photos,
 the score with its reasons, and everyone's IDs and comments are on screen while the ID is
 being posted, and the next observation appears once the site has confirmed it, so that is
-your time to object. Observations below the cutoff are set aside. After the number of automatic IDs you chose, a sound plays and the
-ones set aside come up for you to decide.
+your time to object. The others are set aside. After the number of automatic IDs you
+chose, a sound plays and the ones set aside come up for you to decide.
 
 | Key | Action |
 | --- | --- |
@@ -488,7 +490,7 @@ and goes on, and any other choice (another name, skip) settles it too.
 field, or a Mushroom Observer record has an iNaturalist link, the same ID is made there
 at the same time, on Mushroom Observer with an “I'd Call It That” vote. A link can be wrong, so Vision
 looks at that record's own photos first, and they appear after the observation's own to
-compare. If Vision sees a different fungus there, if the dates are more than a day apart,
+compare. If Vision gives the barcode's name less than 10% there, if the dates are more than a day apart,
 or if you called it something else there, the observation waits for you. Accepting it then
 identifies the linked record only if Vision saw the same fungus in both; `L` does it
 anyway. Correcting or deleting the ID does the same on both sites. If the other site
@@ -497,9 +499,10 @@ enter your Mushroom Observer key in the setup even for an iNaturalist run. Each 
 record takes a Vision lookup of its own, once. URLs in notes don't count as links, and
 with several links none is identified.
 
-**The score.** Agreement starts at 100. Vision's doubt takes off up to 40: at 80%
-confidence 92 is left, at 60% 84, at 30% 72. With the default cutoff of 85, a clean
-barcode is therefore posted automatically when Vision is at least 63% sure.
+**The score** shows how strong the evidence is; only “always reviewed” below keeps an
+observation from being identified automatically. When the barcode's name is Vision's first
+choice, it starts at 100 and Vision's doubt takes off up to 40: at 80% confidence 92 is
+left, at 60% 84, at 30% 72. The number is green when the observation qualifies.
 
 | What | Effect |
 | --- | --- |
@@ -509,11 +512,13 @@ barcode is therefore posted automatically when Vision is at least 63% sure.
 | Some close matches have another name | up to −12 |
 | Only one other specimen has the name | −8 |
 | The barcode matches several names, or the 5.8S gene isn't found | −30 / −25, always reviewed |
-| Vision's first choice is another name, here or on the linked record | 5 to 70 in total, always reviewed |
+| Vision lists the barcode's name, but not first | starts at 45 to 70 instead of 100 |
+| Vision gives the barcode's name less than 10% or doesn't list it, here or on the linked record | always reviewed |
 | Someone questions the sequence (mismatch, contamination, swapped tube…), here or on the linked record | −45, always reviewed |
-| Someone proposed another name after the autovalidation comment, or after the sequence was added on Mushroom Observer | −35 |
+| Someone proposed another name after the autovalidation comment, or after the sequence was added on Mushroom Observer | −35, always reviewed |
 | `ID Update Needed` is Yes | −40, always reviewed |
-| A name field on the observation has another name | −25 |
+| A name field on the observation has another name | −25, always reviewed |
+| Vision can't confirm a fungus, the barcode's name isn't a species, or another ITS sequence here has a different name | always reviewed |
 | You already identified it as something else | always reviewed |
 | The name isn't on the site, or would disagree with a more specific ID | always reviewed |
 

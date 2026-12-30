@@ -38,7 +38,6 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
-    QSpinBox,
     QSplitter,
     QTextBrowser,
     QVBoxLayout,
@@ -346,17 +345,6 @@ class DNAVisionWindow(QMainWindow):
         bar.addWidget(self.activity, 1)
         self.usage_label = QLabel()
         bar.addWidget(self.usage_label)
-        bar.addWidget(QLabel("Automatic at"))
-        self.cutoff = QSpinBox()
-        self.cutoff.setRange(1, 100)
-        self.cutoff.setValue(self.config.cutoff)
-        self.cutoff.setToolTip("Lower scores wait for you. Applies from the next observation.")
-        self.cutoff.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
-        self.cutoff.editingFinished.connect(self.cutoff.clearFocus)
-        self.cutoff.valueChanged.connect(
-            lambda value: self.settings.update_dna_vision_state(cutoff=value)
-        )
-        bar.addWidget(self.cutoff)
         if self.on_inat:
             bar.addWidget(self._button("Pending actions", pending))
 
@@ -388,7 +376,10 @@ class DNAVisionWindow(QMainWindow):
         self.score.setFont(font)
         self.score.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.score.setMinimumWidth(self.score.fontMetrics().horizontalAdvance("100") + 24)
-        self.score.setToolTip("How sure we are that the barcode's name belongs here (0–100)")
+        self.score.setToolTip(
+            "How sure we are that the barcode's name belongs here (0–100).\n"
+            "Green: it qualifies for an automatic ID, whatever the number."
+        )
         head.addWidget(self.score)
         self.title = QLabel()
         self.title.setTextFormat(Qt.TextFormat.RichText)
@@ -469,14 +460,8 @@ class DNAVisionWindow(QMainWindow):
             (Qt.Key.Key_Left, lambda: self._show_photo(self.photo_index - 1)),
             (Qt.Key.Key_Right, lambda: self._show_photo(self.photo_index + 1)),
         ):
-            QShortcut(QKeySequence(key), self, activated=partial(self._key, slot))
+            QShortcut(QKeySequence(key), self, activated=slot)
         self._refresh_buttons()
-
-    def _key(self, slot: Callable[[], Any]) -> None:
-        if self.cutoff.hasFocus():
-            self.cutoff.clearFocus()  # Enter after typing a cutoff isn't "Identify"
-        else:
-            slot()
 
     def _just_moved_on(self) -> bool:
         """The window changed the observation as the user was reacting to the last one."""
@@ -808,11 +793,9 @@ class DNAVisionWindow(QMainWindow):
             if time.monotonic() - prepared.made_at > _STALE_SECONDS:
                 self.exhausted = False
                 self.engine.requeue(prepared.obs_id)
-            elif prepared.assessment.automatic(self.cutoff.value()):
+            else:
                 self._accept(prepared)
                 return
-            else:  # the cutoff went up meanwhile
-                self._set_aside(prepared)
         self._fill()
         if self.working:
             self.activity.setText("Preparing the next one…")
@@ -833,7 +816,7 @@ class DNAVisionWindow(QMainWindow):
         self.working -= 1
         if prepared is None:
             self.exhausted = True
-        elif prepared.assessment.automatic(self.cutoff.value()):
+        elif prepared.assessment.automatic:
             self.ready.append(prepared)
             for photo in self._all_photos(prepared):
                 self._warm_photo(photo)
@@ -916,7 +899,7 @@ class DNAVisionWindow(QMainWindow):
         assessment = entry.prepared.assessment if entry.prepared else None
         if assessment and assessment.review_reasons:
             return assessment.review_reasons[0]
-        return f"it scored {entry.score}, below {self.cutoff.value()}"
+        return "the barcode and Vision don’t agree"
 
     def _finish_run(self, message: str) -> None:
         """Hand over to the user: play the sound and start on the review list."""
@@ -2068,8 +2051,11 @@ class DNAVisionWindow(QMainWindow):
             return
         subject = entry.prepared.subject
         linked = self._linked_text(entry)
-        score = entry.score if entry.score is not None else entry.prepared.assessment.score
-        color = GREEN if score >= self.cutoff.value() else AMBER if score >= 50 else RED
+        assessment = entry.prepared.assessment
+        score = entry.score if entry.score is not None else assessment.score
+        # Once posted, our own ID is one of the reasons to review it.
+        good = assessment.automatic or (entry.is_posted and assessment.agrees)
+        color = GREEN if good else AMBER if score >= 50 else RED
         self.score.setText(str(score))
         self.score.setStyleSheet(f"QLabel {{ color: {color}; }}")
         name = entry.name or "No name for this barcode"

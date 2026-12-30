@@ -30,7 +30,8 @@ from observation_workbench.api.observation_url import (
 from observation_workbench.services import mycomap_barcodes as barcodes
 from observation_workbench.services.dna_vision import (
     DEFAULT_AUTO_COUNT,
-    DEFAULT_CUTOFF,
+    MIN_VISION,
+    REVIEW_IDENTITY,
     SOURCE_INAT,
     SOURCE_LABELS,
     SOURCE_MO,
@@ -51,7 +52,6 @@ MAX_AUTO_COUNT = 5000
 @dataclass(frozen=True)
 class DNAVisionConfig:
     source: str
-    cutoff: int
     auto_count: int
     params: tuple[tuple[str, str], ...] = ()
     sound: bool = True
@@ -67,7 +67,7 @@ def _int(value: object, default: int, low: int, high: int) -> int:
 
 
 class DNAVisionSetupDialog(QDialog):
-    """Choose the site, the cutoff score and how many to identify automatically."""
+    """Choose the site and how many to identify automatically."""
 
     def __init__(
         self,
@@ -88,9 +88,10 @@ class DNAVisionSetupDialog(QDialog):
         layout = QVBoxLayout(self)
         intro = QLabel(
             "Finds observations with an ITS barcode, names the barcode with MycoMap’s "
-            "validated sequences, and asks MycoMap Vision about the photos. When both "
-            "give the same name and the score reaches your cutoff, <b>the "
-            "identification is posted without asking</b> while you watch. Everything "
+            "validated sequences, and asks MycoMap Vision about the photos. When the "
+            f"barcode matches at {REVIEW_IDENTITY}% or better and Vision gives that name at least "
+            f"{MIN_VISION:.0%}, <b>the identification is posted without asking</b> while you "
+            "watch, unless something else speaks against it. Everything "
             "else waits for your decision. You can correct or delete any of them. A linked "
             "record on the other site gets the same ID if Vision sees the same fungus there."
         )
@@ -109,14 +110,6 @@ class DNAVisionSetupDialog(QDialog):
 
         form = QFormLayout()
         layout.addLayout(form)
-        self._cutoff = QSpinBox()
-        self._cutoff.setRange(1, 100)
-        self._cutoff.setValue(_int(state.get("cutoff"), DEFAULT_CUTOFF, 1, 100))
-        self._cutoff.setToolTip(
-            "Observations scoring below this wait for you. Some always do, such as "
-            "those you have identified before or with a barcode match under 99.5%."
-        )
-        form.addRow("Identify automatically at a score of", self._cutoff)
         self._count = QSpinBox()
         self._count.setRange(0, MAX_AUTO_COUNT)
         self._count.setSpecialValueText("None, only review what is waiting")
@@ -256,7 +249,6 @@ class DNAVisionSetupDialog(QDialog):
         source = self._source()
         return DNAVisionConfig(
             source=source,
-            cutoff=self._cutoff.value(),
             auto_count=self._count.value(),
             params=self._params() if source == SOURCE_INAT else (),
             sound=self._sound.isChecked(),
@@ -279,7 +271,6 @@ class DNAVisionSetupDialog(QDialog):
             return
         self._settings.update_dna_vision_state(
             source=self._source(),
-            cutoff=self._cutoff.value(),
             auto_count=self._count.value(),
             sound=self._sound.isChecked(),
             url=self._url.text().strip(),

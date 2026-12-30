@@ -86,7 +86,7 @@ class INatEngineTests(EngineCase):
         found = self.drain(self.engine(site, seen))
         self.assertEqual([p.obs_id for p in found], [3, 2, 1])
         self.assertEqual(found[0].target.taxon_id, MUSCARIA["id"])
-        self.assertTrue(found[0].assessment.automatic(85))
+        self.assertTrue(found[0].assessment.automatic)
         # Nothing was marked reviewed, so another run finds them, without asking Vision.
         self.assertEqual(len(self.drain(self.engine(site, seen))), 3)
         self.assertEqual(seen.asked, [3, 2, 1])
@@ -132,7 +132,7 @@ class INatEngineTests(EngineCase):
     def test_your_other_id_goes_to_review(self):
         mine = observation(1, its(1), identifications=[ident(LOGIN, PANTHERINA)])
         (prepared,) = self.drain(self.engine(self.site(mine), FakeVision({1: GOOD})))
-        self.assertFalse(prepared.assessment.automatic(1))
+        self.assertFalse(prepared.assessment.automatic)
 
     def test_a_sequence_that_is_not_its_costs_no_vision(self):
         none = {"status": "none", "others": []}
@@ -234,7 +234,7 @@ class MOEngineTests(EngineCase):
                 site.client.observations_by_id[1]["external_links"] = link_to_inat(501)
             seen = FakeVision({1: GOOD, 500: there, 501: there})
             (prepared,) = self.drain(self.engine(site, seen, other=inat))
-            self.assertEqual((prepared.linked.same, prepared.assessment.automatic(85)), (same, same))
+            self.assertEqual((prepared.linked.same, prepared.assessment.automatic), (same, same))
             self.assertEqual(prepared.linked.target.taxon_id, MUSCARIA["id"])
 
     def test_a_shared_linked_record_uses_vision_once(self):
@@ -289,7 +289,7 @@ class MOEngineTests(EngineCase):
             return dna() if bases == its(1) else dna("Russula emetica")
 
         (prepared,) = self.drain(self.engine(site, FakeVision({1: GOOD}), answer))
-        self.assertFalse(prepared.assessment.automatic(1))
+        self.assertFalse(prepared.assessment.automatic)
 
     def test_my_vote_counts_as_my_id(self):
         voted = mo_observation(

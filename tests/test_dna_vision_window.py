@@ -92,13 +92,13 @@ class WindowCase(unittest.TestCase):
             self.app.processEvents()
             time.sleep(0.005)
 
-    def build(self, source, site, seen, answer=None, *, count=5, cutoff=85, login=LOGIN, other=None):
+    def build(self, source, site, seen, answer=None, *, count=5, login=LOGIN, other=None):
         engine = DNAVisionEngine(
             site, self.store, lambda: "token", other=other, vision=seen, lookup=lambda b, x: dict(answer or dna())
         )
         window = ui.DNAVisionWindow(
             DNAVisionConfig(
-                source, cutoff, count, mo_login=LOGIN, mo_api_key="key" if other else ""
+                source, count, mo_login=LOGIN, mo_api_key="key" if other else ""
             ),
             login=login,
             settings=self.settings,
@@ -159,10 +159,16 @@ class INatWindowTests(WindowCase):
         self.assertEqual({w[1] for w in self.inat.writes}, {1, 2, 3, 4})
         self.assertEqual(sorted(self.seen.asked), [1, 2, 3, 4])
 
-    def test_the_cutoff_holds_back(self):
-        window = self.start({1: GOOD}, observation(1, its(1)), cutoff=99)
+    def test_ten_percent_is_enough_even_when_another_name_is_first(self):
+        first = ("Amanita pantherina", 0.7)
+        window = self.start(
+            {1: vision(first, ("Amanita muscaria", 0.09)), 2: vision(first, ("Amanita muscaria", 0.1))},
+            *(observation(i, its(i)) for i in (1, 2)),
+        )
         self.until(lambda: self.settled(window))
-        self.assertEqual(self.inat.writes, [])
+        self.assertEqual(self.inat.writes, [("identify", 2, MUSCARIA["id"], None)])
+        self.assertEqual(self.store.get("inat", LOGIN, 2).status, status.IDENTIFIED)
+        self.assertEqual(window.current.obs_id, 1)
         window._approve()
         self.until(lambda: self.settled(window))
         self.assertEqual(self.store.get("inat", LOGIN, 1).status, status.APPROVED)

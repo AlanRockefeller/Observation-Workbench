@@ -446,7 +446,7 @@ class AppSettings:
     def dna_vision_state(self) -> dict:
         """Setup choices for DNA + Vision ID (JSON object).
 
-        Keys: ``source`` ("inat" or "mo"), ``cutoff``, ``auto_count`` (ints),
+        Keys: ``source`` ("inat" or "mo"), ``auto_count`` (int),
         ``url``, ``mo_observer`` (str) and ``sound`` (bool). What was already
         reviewed is not here but in ``dna_vision.db``.
         """
