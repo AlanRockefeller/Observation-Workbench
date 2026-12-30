@@ -235,7 +235,8 @@ class HomePage(QWidget):
         column.addWidget(
             _wrapped(
                 "Visual bulk identify posts an ID when you click a thumbnail. "
-                "Clicking a suggested name in MycoMap Vision Bulk Identify requests an ID without a comment."
+                "Clicking a suggested name in MycoMap Vision Bulk Identify requests an ID without a comment. "
+                "DNA + Vision ID posts IDs by itself while you watch."
             )
         )
 

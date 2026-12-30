@@ -200,6 +200,10 @@ class IdentifyDispatchRejection:
 class VerificationResult:
     status: VerificationStatus
     diagnostic: str = ""
+    # The identification that confirmed it.  When the write's own response was
+    # lost, this is the only way to learn what to withdraw or delete later.
+    object_id: str = ""
+    object_uuid: str = ""
 
     @property
     def confirmed(self) -> bool:
@@ -506,6 +510,34 @@ class IdentifyActionManager(QObject):
             observation_id=observation_id,
             observation_uuid=observation_uuid,
             action_type="withdraw_identification",
+            payload={
+                "identification_uuid": identification,
+                "taxon_id": int(taxon_id),
+            },
+            desired_state=None,
+        )
+        result = self._db.enqueue_identification_or_comment(action)
+        self._emit_enqueue_changes(result)
+        return result
+
+    def queue_deletion(
+        self,
+        *,
+        account_login: str,
+        observation_id: int,
+        observation_uuid: str,
+        identification_uuid: str,
+        taxon_id: int,
+    ) -> IdentifyEnqueueResult:
+        """Journal the permanent deletion of one identification this account posted."""
+        identification = _normalise_uuid(identification_uuid)
+        if not identification:
+            raise ValueError("Deletion requires a valid identification UUID")
+        action = self._new_action(
+            account_login=account_login,
+            observation_id=observation_id,
+            observation_uuid=observation_uuid,
+            action_type="delete_identification",
             payload={
                 "identification_uuid": identification,
                 "taxon_id": int(taxon_id),
@@ -1532,6 +1564,8 @@ class IdentifyActionManager(QObject):
                 action_id,
                 ActionPhase.VERIFICATION_READ,
                 _verification_outcome(verification),
+                server_object_id=verification.object_id,
+                server_object_uuid=verification.object_uuid,
                 verification=verification,
                 diagnostic=verification.diagnostic,
                 identity=identity,
@@ -1664,8 +1698,8 @@ class IdentifyActionManager(QObject):
             write_started=True,
             write_response_received=True,
             response_metadata=response_metadata,
-            server_object_id=server_id,
-            server_object_uuid=server_uuid,
+            server_object_id=server_id or verification.object_id,
+            server_object_uuid=server_uuid or verification.object_uuid,
             verification=verification,
             diagnostic=verification.diagnostic,
             identity=identity,
@@ -1846,6 +1880,13 @@ class IdentifyActionManager(QObject):
             return lambda: self._client.withdraw_identification_v2(
                 token, identification_uuid
             )
+        if kind == "delete_identification":
+            identification_uuid = _normalise_uuid(payload["identification_uuid"])
+            if not identification_uuid:
+                raise ValueError("invalid identification uuid")
+            return lambda: self._client.delete_identification_v2(
+                token, identification_uuid
+            )
         if kind == "comment":
             body = str(payload["body"])
             return lambda: self._client.create_comment_v2(token, observation_uuid, body)
@@ -1896,6 +1937,8 @@ class IdentifyActionManager(QObject):
                 )
             if kind == "withdraw_identification":
                 return _verify_withdrawal(action, observation, identity)
+            if kind == "delete_identification":
+                return _verify_deletion(action, observation)
             if kind == "comment":
                 return _verify_comment(
                     action, observation, identity, server_id, server_uuid
@@ -2198,6 +2241,10 @@ def _match_identification_record(
         return VerificationResult(
             VerificationStatus.MISMATCHED, "identification_body_mismatch"
         )
+    found = {
+        "object_id": str(record.get("id") or ""),
+        "object_uuid": _normalise_uuid(record.get("uuid")),
+    }
     if record.get("current") is not True:
         # ``current`` is a supersession flag, not evidence that this action's
         # write failed: iNaturalist clears it as soon as the same account posts
@@ -2205,9 +2252,9 @@ def _match_identification_record(
         # write reached the server, and reporting it as missing would invite a
         # duplicate resubmission -- exactly what this journal exists to prevent.
         return VerificationResult(
-            VerificationStatus.CONFIRMED, "identification_superseded"
+            VerificationStatus.CONFIRMED, "identification_superseded", **found
         )
-    return VerificationResult(VerificationStatus.CONFIRMED)
+    return VerificationResult(VerificationStatus.CONFIRMED, **found)
 
 
 def _verify_withdrawal(
@@ -2253,6 +2300,35 @@ def _verify_withdrawal(
     return VerificationResult(
         VerificationStatus.NOT_FOUND, "withdrawn_identification_not_found"
     )
+
+
+def _verify_deletion(
+    action: dict[str, Any], observation: dict[str, Any]
+) -> VerificationResult:
+    """Confirmed only by a readable identification list without the record."""
+    records, diagnostic, present = _records(observation, "identifications")
+    if records is None:
+        return VerificationResult(VerificationStatus.INSUFFICIENT_FIELDS, diagnostic)
+    if not present:
+        return VerificationResult(
+            VerificationStatus.INSUFFICIENT_FIELDS, "missing_identifications"
+        )
+    target_uuid = _normalise_uuid(_action_payload(action).get("identification_uuid"))
+    if not target_uuid:
+        return VerificationResult(
+            VerificationStatus.INSUFFICIENT_FIELDS, "invalid_payload"
+        )
+    uuids = [_normalise_uuid(record.get("uuid")) for record in records]
+    if target_uuid in uuids:
+        return VerificationResult(
+            VerificationStatus.MISMATCHED, "identification_still_present"
+        )
+    if not all(uuids):
+        # An identification without a readable UUID could be the deleted one.
+        return VerificationResult(
+            VerificationStatus.INSUFFICIENT_FIELDS, "missing_identification_uuid"
+        )
+    return VerificationResult(VerificationStatus.CONFIRMED)
 
 
 def _verify_comment(
@@ -2639,7 +2715,7 @@ def _journal_action_is_executable(action: dict[str, Any]) -> bool:
             return bool(_as_positive_int(payload.get("taxon_id"))) and isinstance(
                 payload.get("body", ""), str
             )
-        if kind == "withdraw_identification":
+        if kind in {"withdraw_identification", "delete_identification"}:
             return bool(_normalise_uuid(payload.get("identification_uuid"))) and bool(
                 _as_positive_int(payload.get("taxon_id"))
             )

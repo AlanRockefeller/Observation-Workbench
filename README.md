@@ -16,6 +16,7 @@ Use `./start.sh` from the repo root to launch it. That is the recommended entry 
 - Supervise bulk provisional-name agreements with pause, skip, and review controls
 - Work through an iNaturalist Identify query in a dedicated window with large photos
 - Bulk-disagree to a coarser taxon, or apply MycoMap's autovalidated sequence IDs
+- Identify DNA-barcoded observations where the barcode and MycoMap Vision agree, on iNaturalist or Mushroom Observer, while you watch
 - Edit the `Provisional Species Name` and `Species Name Override` observation fields in bulk
 - Discover and durably record DNA-barcode links between observations
 - Find DNA-barcoded observations whose identification votes deserve a second look
@@ -438,6 +439,111 @@ The upper-right **Prefetch** control sets how many batches to analyze ahead
 (default 1, maximum 10). Set it to 0 to turn it off. Background requests
 use your Vision allowance even if you stop early. Prefetching alone never
 marks an observation reviewed or posts an ID.
+
+### DNA + Vision ID
+
+**Action → DNA + Vision ID…** (or its card on the start page) looks through
+observations that have an ITS barcode: the `DNA Barcode ITS` field on
+iNaturalist, or a sequence on Mushroom Observer. For each one it
+
+1. names the barcode by comparing it with MycoMap's validated sequences,
+2. asks MycoMap Vision what the photos show, and
+3. scores from 0 to 100 how sure it is that the barcode's name belongs there.
+
+When both give the same name and the score reaches your cutoff (85 unless you change
+it), **it posts the identification without asking and without a comment**. The photos,
+the score with its reasons, and everyone's IDs and comments are on screen while the ID is
+being posted, and the next observation appears once the site has confirmed it, so that is
+your time to object. Observations below the cutoff are set aside. After the number of automatic IDs you chose, a sound plays and the
+ones set aside come up for you to decide.
+
+| Key | Action |
+| --- | --- |
+| `Space` | Pause or continue; after a run, identify more |
+| `Enter` | Accept the barcode's name for an observation that needs review |
+| `I` | Use another name, or correct an ID that was posted |
+| `S` | Skip an observation that needs review |
+| `Del` | Delete your ID |
+| `O` | Open the observation in the browser |
+| `L` | Post the ID on the linked record of the other site, when it wasn't done automatically |
+| `R` / `Esc` | After an ID couldn't be posted: try again / leave it |
+| `←` / `→` | Previous / next photo |
+
+Click an entry on the left to go back to it. The run pauses while you look and goes on
+when you have corrected it or press `Space`; nothing is posted unseen. Correcting an ID
+less than 24 hours old **deletes** it and posts the new one, so the mistake leaves no
+trace. An older one is superseded and shows as withdrawn.
+
+**Working ahead.** Up to ten observations are prepared in the background, three at a time:
+barcode, Vision, linked record, score and photos. That goes on while you review, pause or
+correct something, but nothing is ever posted from the background: only the observation on
+screen is identified. Working ahead uses your Vision allowance early, not more of it, as
+the answers are kept. While no run is going, at most 20 more are prepared.
+
+**When an ID can't be posted**, the run stops with an alarm and shows the observation with
+a red bar that says what went wrong. `R` tries again, `Esc` leaves it on the review list
+and goes on, and any other choice (another name, skip) settles it too.
+
+**Linked records.** When an iNaturalist observation has a `Mushroom Observer URL`
+field, or a Mushroom Observer record has an iNaturalist link, the same ID is made there
+at the same time, on Mushroom Observer with an “I'd Call It That” vote. A link can be wrong, so Vision
+looks at that record's own photos first, and they appear after the observation's own to
+compare. If Vision sees a different fungus there, if the dates are more than a day apart,
+or if you called it something else there, the observation waits for you. Accepting it then
+identifies the linked record only if Vision saw the same fungus in both; `L` does it
+anyway. Correcting or deleting the ID does the same on both sites. If the other site
+doesn't have the name, only the first is identified. This needs accounts on both sites:
+enter your Mushroom Observer key in the setup even for an iNaturalist run. Each linked
+record takes a Vision lookup of its own, once. URLs in notes don't count as links, and
+with several links none is identified.
+
+**The score.** Agreement starts at 100. Vision's doubt takes off up to 40: at 80%
+confidence 92 is left, at 60% 84, at 30% 72. With the default cutoff of 85, a clean
+barcode is therefore posted automatically when Vision is at least 63% sure.
+
+| What | Effect |
+| --- | --- |
+| Vision is less sure of the linked record's photos | the lower of the two counts |
+| Best match with another specimen is 99.5–99.8% | −6 to −12 |
+| Best match is below 99.5% | −30, always reviewed |
+| Some close matches have another name | up to −12 |
+| Only one other specimen has the name | −8 |
+| The barcode matches several names, or the 5.8S gene isn't found | −30 / −25, always reviewed |
+| Vision's first choice is another name, here or on the linked record | 5 to 70 in total, always reviewed |
+| Someone questions the sequence (mismatch, contamination, swapped tube…), here or on the linked record | −45, always reviewed |
+| Someone proposed another name after the autovalidation comment, or after the sequence was added on Mushroom Observer | −35 |
+| `ID Update Needed` is Yes | −40, always reviewed |
+| A name field on the observation has another name | −25 |
+| You already identified it as something else | always reviewed |
+| The name isn't on the site, or would disagree with a more specific ID | always reviewed |
+
+An observation's own record in MycoMap never counts as a match, nor does its linked
+record on the other site.
+
+**Is it ITS?** A Mushroom Observer sequence can have any label, so the bases decide: a
+sequence counts as ITS when it contains part of the 5.8S gene, which lies between ITS1
+and ITS2. A match alone isn't enough, because many references run on into LSU.
+A Mushroom Observer sequence that gives only a GenBank or ENA accession is read from NCBI
+and kept, and goes through the same check. UNITE accessions are left alone.
+
+**What is remembered.** iNaturalist and Mushroom Observer each have a permanent list of
+what was identified, skipped or passed over, per account, in `dna_vision.db` beside the
+app's other databases. Those are never looked at again, and Vision is never asked twice
+about an observation. Observations you have already given the barcode's name are passed
+over before Vision is asked. Observations still waiting for your review stay on the left
+the next time you open the window. Failed lookups aren't listed, so a later run tries
+them again. Each run starts from the newest, so barcodes added since are found.
+
+**MycoMap's sequences** are searched on your computer; the barcode isn't sent anywhere.
+The first run downloads them (about 45 MB) and, unless it is installed or
+facebook-vision already fetched it, NCBI BLAST+ (about 300 MB, of which two programs are
+kept). They are refreshed weekly in the background. On Windows, install BLAST+ first.
+
+**Mushroom Observer** needs your username and an API key. The app votes “I'd Call It
+That” for the name, proposing it first if nobody has, and gives the barcode and Vision
+under “Used references”. Mushroom Observer asks for five seconds between requests. Records
+are therefore read many at a time, and an ID never waits behind a background read, but
+posting there can still take several seconds.
 
 ### Visual Bulk Identify
 

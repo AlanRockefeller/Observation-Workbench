@@ -442,6 +442,25 @@ class AppSettings:
         state["progress"] = progress
         self.vision_bulk_state = state
 
+    @property
+    def dna_vision_state(self) -> dict:
+        """Setup choices for DNA + Vision ID (JSON object).
+
+        Keys: ``source`` ("inat" or "mo"), ``cutoff``, ``auto_count`` (ints),
+        ``url``, ``mo_observer`` (str) and ``sound`` (bool). What was already
+        reviewed is not here but in ``dna_vision.db``.
+        """
+        raw = self._s.value("dna_vision/state", "", type=str)
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except (TypeError, ValueError):
+            parsed = {}
+        return parsed if isinstance(parsed, dict) else {}
+
+    def update_dna_vision_state(self, **changes) -> None:
+        state = {**self.dna_vision_state, **changes}
+        self._s.setValue("dna_vision/state", json.dumps(state))
+
     # ------------------------------------------------------------------
     # Bulk disagree setup defaults
     # ------------------------------------------------------------------

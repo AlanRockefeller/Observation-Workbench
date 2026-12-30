@@ -21,9 +21,16 @@ from observation_workbench.services.identify_action_presentation import (
 
 # Writes that set a state rather than add something: sending one again after
 # it already went through changes nothing, so a retry can't duplicate.
-# Withdrawing sets one specific identification to not current, so it counts.
+# Withdrawing sets one specific identification to not current, and deleting
+# removes one specific identification, so both count.
 DESIRED_STATE_TYPES = frozenset(
-    {"reviewed", "favorite", "quality_metric", "withdraw_identification"}
+    {
+        "reviewed",
+        "favorite",
+        "quality_metric",
+        "withdraw_identification",
+        "delete_identification",
+    }
 )
 UNCERTAIN_STATES = frozenset({"ambiguous", "submitted_unverified"})
 # QMessageBox doesn't scroll, so a long list would push its buttons off screen.

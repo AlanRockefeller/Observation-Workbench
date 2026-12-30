@@ -149,6 +149,9 @@ IDENTIFY_ACTION_TYPES = frozenset(
         # Withdraw (set current=false on) one identification this account
         # posted earlier.  Used by Visual Bulk Identify's undo.
         "withdraw_identification",
+        # Delete one identification this account posted earlier, leaving no
+        # trace on the observation.  Used by DNA + Vision ID's corrections.
+        "delete_identification",
     }
 )
 # Optional write-time precondition journaled with an identification.  The
@@ -504,7 +507,7 @@ def _validate_identify_payload(action_type: str, payload: Any) -> None:
         if "disagreement" in payload and not isinstance(payload["disagreement"], bool):
             raise ValueError("Identification disagreement must be a boolean")
         return
-    if action_type == "withdraw_identification":
+    if action_type in {"withdraw_identification", "delete_identification"}:
         if set(payload) != {"identification_uuid", "taxon_id"}:
             raise ValueError(
                 "Withdrawal payload must contain exactly identification_uuid and taxon_id"
@@ -1118,9 +1121,10 @@ class CacheDB:
             "identification",
             "comment",
             "withdraw_identification",
+            "delete_identification",
         }:
             raise ValueError(
-                "This enqueue method accepts identification, withdrawal, or "
+                "This enqueue method accepts identification, withdrawal, deletion, or "
                 "comment actions only"
             )
 

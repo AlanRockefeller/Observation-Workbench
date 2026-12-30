@@ -9,6 +9,7 @@ import httpx
 
 BASE_URL = "https://vision.mycomap.org/api/v1"
 DEFAULT_TIMEOUT = httpx.Timeout(120.0, connect=15.0)
+MO_TIMEOUT = httpx.Timeout(240.0, connect=15.0)
 
 
 @dataclass(frozen=True)
@@ -35,25 +36,59 @@ class MycomapVisionClient:
         top_k: int = 5,
         rerun: bool = False,
     ) -> dict[str, Any]:
-        observation_id = int(observation_id)
-        if observation_id <= 0:
-            raise ValueError("A positive iNaturalist observation ID is required")
-        credential = str(token or "").strip()
-        if not credential:
-            raise MycomapVisionError("No MycoMap Vision token is configured.")
+        return self.identify("inat", observation_id, token, top_k=top_k, rerun=rerun)
 
+    def identify(
+        self,
+        source: str,
+        observation_id: int,
+        token: str,
+        *,
+        top_k: int = 5,
+        rerun: bool = False,
+    ) -> dict[str, Any]:
+        """Identify an iNaturalist (``inat``) or Mushroom Observer (``mo``) observation."""
         payload: dict[str, Any] = {"top_k": max(1, min(10, int(top_k)))}
         if rerun:
             payload["rerun"] = True
+        path = f"identify/{_source(source)}/{_positive_id(observation_id)}"
+        return self._request(
+            "POST",
+            path,
+            token,
+            json=payload,
+            # Vision reads MO photos 5 seconds apart, and up to 10 of them.
+            timeout=MO_TIMEOUT if source == "mo" else DEFAULT_TIMEOUT,
+        )
+
+    def kept_answer(
+        self, source: str, observation_id: int, token: str
+    ) -> dict[str, Any] | None:
+        """The answer Vision already holds, which costs no allowance, or None."""
+        path = f"answers/{_source(source)}/{_positive_id(observation_id)}"
         try:
-            response = httpx.post(
-                f"{BASE_URL}/identify/inat/{observation_id}",
+            return self._request("GET", path, token, timeout=DEFAULT_TIMEOUT)
+        except MycomapVisionError as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+
+    def _request(
+        self, method: str, path: str, token: str, *, json=None, timeout
+    ) -> dict[str, Any]:
+        credential = str(token or "").strip()
+        if not credential:
+            raise MycomapVisionError("No MycoMap Vision token is configured.")
+        try:
+            response = httpx.request(
+                method,
+                f"{BASE_URL}/{path}",
                 headers={
                     "Authorization": f"Bearer {credential}",
                     "Accept": "application/json",
                 },
-                json=payload,
-                timeout=DEFAULT_TIMEOUT,
+                json=json,
+                timeout=timeout,
             )
         except httpx.TimeoutException as exc:
             raise MycomapVisionError(
@@ -79,6 +114,19 @@ class MycomapVisionClient:
                 status_code=response.status_code,
             )
         return result
+
+
+def _source(source: str) -> str:
+    if source not in {"inat", "mo"}:
+        raise ValueError(f"Unknown observation source: {source}")
+    return source
+
+
+def _positive_id(observation_id: int) -> int:
+    value = int(observation_id)
+    if value <= 0:
+        raise ValueError("A positive observation ID is required")
+    return value
 
 
 def _response_error(response: httpx.Response) -> MycomapVisionError:
@@ -113,7 +161,7 @@ def _response_error(response: httpx.Response) -> MycomapVisionError:
     elif response.status_code in {429, 503}:
         message = detail or "MycoMap Vision is busy. Try again later."
     elif response.status_code == 404 and code == "observation_not_found":
-        message = "MycoMap Vision could not find this iNaturalist observation."
+        message = "MycoMap Vision could not find this observation."
     elif response.status_code == 422 and code == "no_usable_photos":
         message = "This observation has no photos MycoMap Vision can use."
     else:

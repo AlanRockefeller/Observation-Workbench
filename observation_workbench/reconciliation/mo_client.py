@@ -11,8 +11,9 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Iterator, Optional
 
 import httpx
 
@@ -130,6 +131,8 @@ class MOClient:
         self._lock = threading.Lock()
         self._last_finished = 0.0
         self._last_runtime = 0.0
+        self._writes_waiting = 0
+        self._count_lock = threading.Lock()
         # Separate transport for the image hosts: absolute URLs rather than
         # MO_API_BASE, and redirects MUST be followed because an archived
         # original is served by redirecting to the storage bucket. The API
@@ -146,6 +149,29 @@ class MOClient:
     def close(self) -> None:
         self._client.close()
         self._image_client.close()
+
+    @contextmanager
+    def _read_turn(self, cancelled: Callable[[], bool]) -> Iterator[None]:
+        """Hold the lock for one read, sitting out the spacing without it.
+
+        A write then never queues behind reads that are only waiting: someone is
+        watching the write, while reads are often made ahead of time.
+        """
+        while True:
+            before = self._last_finished
+            self._wait(cancelled)
+            self._lock.acquire()
+            if cancelled() or (
+                before == self._last_finished and not self._writes_waiting
+            ):
+                break
+            # Another request went first, or a write is waiting to.
+            self._lock.release()
+            time.sleep(0.05)
+        try:
+            yield
+        finally:
+            self._lock.release()
 
     def _wait(self, cancelled: Callable[[], bool]) -> None:
         minimum = max(5.0, self._last_runtime)
@@ -287,7 +313,7 @@ class MOClient:
         *,
         accept_help_error: bool = False,
     ) -> dict[str, Any]:
-        with self._lock:
+        with self._read_turn(cancelled):
             self._wait(cancelled)
             if cancelled():
                 raise ReconciliationCancelled("Reconciliation scan cancelled")
@@ -529,6 +555,102 @@ class MOClient:
             row for row in rows if _positive_int(row.get("observation_id")) in wanted
         ]
         return {"results": matched, "total_results": len(matched)}
+
+    def sequences_page(
+        self,
+        page: int,
+        cancelled: Callable[[], bool],
+        *,
+        observer: str = "",
+    ) -> dict[str, Any]:
+        """Read one page of every sequence on MO, oldest first, bases included.
+
+        ``detail=low`` keeps ``locus``, ``bases`` and ``observation_id`` and
+        returns 1000 rows a page instead of 100. No ``locus`` filter: the locus
+        is free text, so an ITS sequence can carry any label.
+        """
+        params: dict[str, Any] = {"detail": "low", "page": max(1, int(page))}
+        if observer.strip():
+            params["observer"] = observer.strip()
+        return self._get("sequences", params, cancelled)
+
+    def names_matching(
+        self, name: str, cancelled: Callable[[], bool]
+    ) -> list[dict[str, Any]]:
+        """Return MO's records for one exact scientific name, or none.
+
+        MO answers an unknown name with a FATAL error at HTTP 200; that is a
+        normal negative answer here, not a failure (see resolve_user).
+        """
+        wanted = name.strip()
+        if not wanted:
+            return []
+        try:
+            payload = self._get("names", {"name": wanted, "detail": "low"}, cancelled)
+        except MOAPIError as exc:
+            if exc.error_code in {"objectnotfoundbystring", "namedoesntparse"}:
+                return []
+            raise
+        return _results(payload)
+
+    def namings_for(
+        self, observation_ids: Iterable[int], cancelled: Callable[[], bool]
+    ) -> list[dict[str, Any]]:
+        """Read observations' proposed names with their dates, which the
+        observations' own records leave out."""
+        return self._batched("namings", "observation", observation_ids, cancelled)[
+            "results"
+        ]
+
+    def create_naming(
+        self,
+        api_key: str,
+        observation_id: int,
+        name_id: int,
+        cancelled: Callable[[], bool],
+        *,
+        vote: float,
+        references: str,
+    ) -> dict[str, Any]:
+        """Propose a name with a vote. ``references`` is MO's "Used references"
+        reason; without any reason MO records "Recognized by sight"."""
+        return self._write(
+            "POST",
+            "namings",
+            {
+                "api_key": api_key,
+                "observation": int(observation_id),
+                "name": int(name_id),
+                "vote": vote,
+                "reason_2": references,
+            },
+            cancelled,
+        )
+
+    def vote_on_naming(
+        self,
+        api_key: str,
+        naming_id: int,
+        vote: float,
+        cancelled: Callable[[], bool],
+    ) -> dict[str, Any]:
+        """Set this account's vote on a naming; 0 removes the vote."""
+        return self._write(
+            "PATCH",
+            "namings",
+            {"api_key": api_key, "id": int(naming_id), "set_vote": vote},
+            cancelled,
+        )
+
+    def delete_naming(
+        self, api_key: str, naming_id: int, cancelled: Callable[[], bool]
+    ) -> dict[str, Any]:
+        return self._write(
+            "DELETE",
+            "namings",
+            {"api_key": api_key, "id": int(naming_id)},
+            cancelled,
+        )
 
     def external_sites(self, cancelled: Callable[[], bool]) -> dict[str, Any]:
         return self._get("external_sites", {"detail": "low"}, cancelled)
@@ -841,6 +963,23 @@ class MOClient:
         files: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         """Submit one unsafe API2 request exactly once, then return for verification."""
+        with self._count_lock:
+            self._writes_waiting += 1
+        try:
+            return self._write_now(method, endpoint, data, cancelled, files=files)
+        finally:
+            with self._count_lock:
+                self._writes_waiting -= 1
+
+    def _write_now(
+        self,
+        method: str,
+        endpoint: str,
+        data: dict[str, Any],
+        cancelled: Callable[[], bool],
+        *,
+        files: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
         with self._lock:
             self._wait(cancelled)
             if cancelled():
