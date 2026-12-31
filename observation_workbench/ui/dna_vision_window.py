@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QIcon, QImage, QKeySequence, QPixmap, QShortcut
+from PySide6.QtGui import QColor, QIcon, QImage, QKeySequence, QPalette, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSplitter,
+    QStyledItemDelegate,
     QTextBrowser,
     QVBoxLayout,
     QWidget,
@@ -129,6 +130,24 @@ _STATUS_TEXT = {
     status.NEEDS_REVIEW: "needs review",
     status.LINKED: "identified",
 }
+
+
+class _RowDelegate(QStyledItemDelegate):
+    """Sets the list's entries, which run to several lines, apart from each other."""
+
+    PADDING = 5  # above and below the text
+
+    def sizeHint(self, option, index) -> QSize:
+        return super().sizeHint(option, index) + QSize(0, 2 * self.PADDING)
+
+    def paint(self, painter, option, index) -> None:
+        super().paint(painter, option, index)
+        line = option.palette.color(QPalette.ColorRole.Text)
+        line.setAlpha(60)  # faint on light and dark themes alike
+        painter.save()
+        painter.setPen(line)
+        painter.drawLine(option.rect.bottomLeft(), option.rect.bottomRight())
+        painter.restore()
 
 
 # ---------------------------------------------------------------------------
@@ -444,7 +463,9 @@ class DNAVisionWindow(QMainWindow):
         split.setStretchFactor(0, 0)
         split.setStretchFactor(1, 1)
         split.setStretchFactor(2, 0)
-        split.setSizes([250, 900, 400])
+        # Wide enough for most names on one line, whatever the font size.
+        name = self.fontMetrics().horizontalAdvance("100  Pseudolyophyllum brunneoceraceum")
+        split.setSizes([max(250, name + 40), 900, 400])
 
         for key, slot in (
             (Qt.Key.Key_Space, self._toggle_run),
@@ -479,7 +500,7 @@ class DNAVisionWindow(QMainWindow):
         widget = QListWidget()
         widget.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         widget.setWordWrap(True)
-        widget.setAlternatingRowColors(True)
+        widget.setItemDelegate(_RowDelegate(widget))
         widget.itemClicked.connect(self._item_clicked)
         return widget
 
@@ -1951,7 +1972,9 @@ class DNAVisionWindow(QMainWindow):
             wanted.insertItem(wanted.count() if wanted is self.review_list else 0, item)
         score = "–" if entry.score is None else str(entry.score)
         state = entry.busy or _STATUS_TEXT.get(entry.status, entry.status)
-        text = f"{score}  {entry.name or 'No name'}\n#{entry.obs_id} · {state}"
+        text = f"{score}  {entry.name or 'No name'}\n#{entry.obs_id}"
+        if entry.busy or entry.status != status.NEEDS_REVIEW:  # the list's title says that one
+            text += f" · {state}"
         if entry.note:
             text += f"\n{entry.note}"
         if linked := self._linked_text(entry):
@@ -2151,7 +2174,7 @@ class DNAVisionWindow(QMainWindow):
         if best.get("name"):
             label = "" if dna.get("status") == "named" else "Closest: "
             parts.append(
-                f"<p>{label}<b>{esc(str(best['name']))}</b><br>"
+                f"<p>{label}<b style='color:{GREEN}'>{esc(str(best['name']))}</b><br>"
                 f"{float(best.get('identity') or 0):.2f}% match · "
                 f"{int(best.get('votes') or 0)} of {int(dna.get('total') or best.get('votes') or 0)} "
                 f"close specimens · {int(dna.get('length') or 0)} bases · "
