@@ -41,7 +41,11 @@ MUSCARIA = taxon(1001, "Amanita muscaria")
 PANTHERINA = taxon(1002, "Amanita pantherina")
 CODED = taxon(1003, "Amanita sp. 'IN57'")
 RUSSULA = taxon(2001, "Russula emetica", parents=(2000,))
-TAXA = [AMANITA, MUSCARIA, PANTHERINA, CODED, RUSSULA]
+# iNaturalist writes varieties without "var.", and has both of these names twice over.
+GUESSOWII = taxon(1004, "Amanita muscaria guessowii", "variety", (1000, 1001))
+TUBARIA_COMPLEX = taxon(3001, "Tubaria furfuracea", "complex", (3000,))
+TUBARIA = taxon(3002, "Tubaria furfuracea", "species", (3000, 3001))
+TAXA = [AMANITA, MUSCARIA, PANTHERINA, CODED, RUSSULA, GUESSOWII, TUBARIA_COMPLEX, TUBARIA]
 
 
 def now(offset: float = 0.0) -> str:
@@ -154,6 +158,8 @@ class FakeINat:
 
     def get_taxa_autocomplete(self, name, per_page=10):
         genus = name.split()[0]
+        if {"var.", "f.", "subsp."} & set(name.split()):
+            return {"results": []}  # as the real one answers
         return {"results": [t for t in TAXA if t["name"].startswith(genus)]}
 
     def get_current_user_v2(self, token):

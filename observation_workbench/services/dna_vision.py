@@ -10,7 +10,9 @@ A sequence can be a perfect match for a species and still be the wrong name for 
 observation (a swapped tube, a contaminant), which is what the photos catch. Every
 adjustment to the score is kept as a :class:`ScoreLine`, so the window can show why.
 
-``review_reasons`` hold an observation back for a person whatever its score is.
+The score only informs. An ID is automatic when Vision gives the barcode's name a chance
+of at least ``MIN_VISION``, first choice or not, and there are no ``review_reasons``:
+photos that could be the species the DNA names are good evidence that the DNA is right.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from observation_workbench.services.autovalidated_ids import (
     AUTOVALIDATION_COMMENT_MARKER,
     AUTOVALIDATOR_LOGIN,
     normalize_taxon_name,
+    without_variety_rank,
 )
 from observation_workbench.services.mycomap_barcodes import name_kind, tidy_name
 from observation_workbench.services.vision_bulk_id import gate_block_message
@@ -33,11 +36,11 @@ SOURCE_INAT = "inat"
 SOURCE_MO = "mo"
 SOURCE_LABELS = {SOURCE_INAT: "iNaturalist", SOURCE_MO: "Mushroom Observer"}
 
-DEFAULT_CUTOFF = 85
 DEFAULT_AUTO_COUNT = 25
 
 FULL_IDENTITY = 99.8  # below this the score goes down
 REVIEW_IDENTITY = 99.5  # below this a person decides
+MIN_VISION = 0.10  # Vision's chance for the barcode's name; below this a person decides
 SHORT_BARCODE = 300
 
 
@@ -72,10 +75,16 @@ class Remark:
     current: bool = True
     disagreement: bool = False
     is_mine: bool = False
+    rank: str = ""  # iNaturalist only
 
     @property
     def is_identification(self) -> bool:
         return bool(self.name)
+
+    @property
+    def label(self) -> str:
+        """The name, told apart from the species that a complex is named after."""
+        return f"{self.name} (complex)" if self.rank == "complex" else self.name
 
 
 @dataclass(frozen=True)
@@ -114,6 +123,19 @@ class Subject:
     def my_identifications(self) -> tuple[Remark, ...]:
         return tuple(r for r in self.remarks if r.is_identification and r.is_mine and r.current)
 
+    def already_mine(self, name: str, find_target: Callable[[], Target | None]) -> bool:
+        """Whether you gave it this name. The complex isn't the species of the same name,
+        so only for a complex is the name's own record needed."""
+        return any(
+            same_name(r.name, name)
+            and (
+                r.rank != "complex"
+                or (target := find_target()) is None
+                or target.taxon_id == r.taxon_id
+            )
+            for r in self.my_identifications
+        )
+
 
 @dataclass(frozen=True)
 class Target:
@@ -141,12 +163,13 @@ class Assessment:
     review_reasons: tuple[str, ...] = ()
     dna_name: str = ""
     vision_name: str = ""
-    agrees: bool = False
+    agrees: bool = False  # Vision gives the barcode's name at least MIN_VISION
     flagged: frozenset[int] = frozenset()  # indexes into Subject.remarks
     linked_flagged: frozenset[int] = frozenset()  # the same for the linked record
 
-    def automatic(self, cutoff: int) -> bool:
-        return self.agrees and not self.review_reasons and self.score >= int(cutoff)
+    @property
+    def automatic(self) -> bool:
+        return self.agrees and not self.review_reasons
 
     def as_json(self) -> dict[str, Any]:
         return {
@@ -159,7 +182,7 @@ class Assessment:
         }
 
     @classmethod
-    def from_json(cls, raw: Mapping[str, Any]) -> "Assessment":
+    def from_json(cls, raw: Mapping[str, Any]) -> Assessment:
         return cls(
             score=int(raw.get("score") or 0),
             lines=tuple(ScoreLine(str(a), int(b)) for a, b in raw.get("lines") or ()),
@@ -186,6 +209,20 @@ def clean_name(name: str) -> str:
         text = f"{bare[1]} sp. '{bare[2]}'"
     # Vision's internal groups of one species ("Amanita muscaria-ca02").
     return tidy_name(_GROUP_LABEL.sub("", text))
+
+
+def without_rank(name: str) -> str:
+    """iNaturalist's spelling: Amanita muscaria guessowii, with no "var." or "f."."""
+    return without_variety_rank(clean_name(name))
+
+
+def with_ranks(name: str) -> list[str]:
+    """Mushroom Observer's possible spellings of a variety written without its rank."""
+    cleaned = clean_name(name)
+    words = cleaned.split()
+    if len(words) != 3 or name_kind(cleaned) != "species":
+        return [cleaned]
+    return [f"{words[0]} {words[1]} {rank} {words[2]}" for rank in ("var.", "f.", "subsp.")]
 
 
 def name_key(name: str) -> str:
@@ -385,6 +422,8 @@ def same_fungus(name: str, vision: Mapping[str, Any], linked_vision: Mapping[str
     there = vision_top(linked_vision)
     if not there or gate_block_message(linked_vision):
         return False
+    if name and _read_photos(name, linked_vision)[0]:
+        return True
     return _binomial_key(there) in {
         _binomial_key(n) for n in (name, vision_top(vision)) if n
     }
@@ -393,7 +432,7 @@ def same_fungus(name: str, vision: Mapping[str, Any], linked_vision: Mapping[str
 def _read_photos(
     name: str, vision: Mapping[str, Any]
 ) -> tuple[bool, list[tuple[str, float]], str]:
-    """Whether Vision's first choice is ``name``, the score lines, and any objection."""
+    """Whether Vision finds ``name`` likely enough, the score lines, and any objection."""
     species = vision_names(vision, "species")
     top, confidence = species[0] if species else ("", 0.0)
     if blocked := gate_block_message(vision):
@@ -402,18 +441,23 @@ def _read_photos(
         (i for i, (n, _c) in enumerate(species) if _binomial_key(n) == _binomial_key(name)),
         None,
     )
-    if position == 0:
-        return True, [
-            ("Vision's first choice is the barcode's name", 100),
-            # Agreement by a hesitant witness is weak evidence.
-            (f"Vision is {confidence:.0%} sure of it", -40 * (1 - confidence)),
-        ], ""
-    objection = f"Vision's first choice is {top}, not {name}" if top else "Vision has no name for these photos"
     if position is not None:
         chance = species[position][1]
-        return False, [
+        likely = chance >= MIN_VISION
+        objection = "" if likely else (
+            f"Vision gives {name} only {chance:.1%}, below {MIN_VISION:.0%}"
+            + (f"; its first choice is {top}" if position else "")
+        )
+        if position == 0:
+            return likely, [
+                ("Vision's first choice is the barcode's name", 100),
+                # Agreement by a hesitant witness is weak evidence.
+                (f"Vision is {confidence:.0%} sure of it", -40 * (1 - confidence)),
+            ], objection
+        return likely, [
             (f"Vision lists the barcode's name #{position + 1} ({chance:.0%})", 45 + 25 * chance)
         ], objection
+    objection = f"Vision's first choice is {top}, and it doesn't list {name}" if top else "Vision has no name for these photos"
     genus = next((c for n, c in vision_names(vision, "genus") if n.casefold() == genus_of(name)), None)
     if genus is not None:
         return False, [(f"Vision agrees only on the genus ({genus:.0%})", 30 + 20 * genus)], objection
@@ -507,12 +551,14 @@ def assess(
         reasons.append("A comment questions the sequence")
     if discussion.other_names:
         add(f"Another name was proposed after the sequence ({discussion.examples[0]})", -35)
+        reasons.append(f"Another name was proposed after the sequence: {discussion.examples[0]}")
     if subject.contested:
         add("“ID Update Needed” is Yes", -40)
         reasons.append("The observation is marked “ID Update Needed”")
     different = [n for n in subject.field_names if name and _binomial_key(n) != _binomial_key(name)]
     if different:
         add(f"A name field on the observation says {different[0]}", -25)
+        reasons.append(f"A name field on the observation says {different[0]}")
     linked_flagged: frozenset[int] = frozenset()
     if linked is not None:
         # One doubt counts once, on whichever site it was raised.
@@ -537,14 +583,18 @@ def assess(
             if not discussion.trouble:
                 add(f"A comment {there} questions the sequence", -45)
             reasons.append(f"A comment {there} questions the sequence")
-        if other.other_names and not discussion.other_names:
-            add(f"Another name was proposed {there} ({other.examples[0]})", -35)
+        if other.other_names:
+            if not discussion.other_names:
+                add(f"Another name was proposed {there} ({other.examples[0]})", -35)
+            reasons.append(f"Another name was proposed {there}: {other.examples[0]}")
         if linked.contested and not subject.contested:
             add(f"“ID Update Needed” is Yes {there}", -40)
             reasons.append(f"“ID Update Needed” is Yes {there}")
         named = [n for n in linked.field_names if name and _binomial_key(n) != _binomial_key(name)]
-        if named and not different:
-            add(f"A name field {there} says {named[0]}", -25)
+        if named:
+            if not different:
+                add(f"A name field {there} says {named[0]}", -25)
+            reasons.append(f"A name field {there} says {named[0]}")
         if not _same_day(subject.observed_on, linked.observed_on):
             reasons.append(
                 f"The linked {SOURCE_LABELS[linked.source]} record has another date "
@@ -561,7 +611,7 @@ def assess(
     # 4. Things only a person should settle.
     mine = subject.my_identifications
     if mine:
-        reasons.append("You already identified this as " + ", ".join(r.name for r in mine))
+        reasons.append("You already identified this as " + ", ".join(r.label for r in mine))
     if name and target is None:
         reasons.append(target_problem or f"{name} isn't on {SOURCE_LABELS[subject.source]}")
     elif target is not None and target.disagreement:
@@ -578,6 +628,13 @@ def assess(
         flagged=frozenset(discussion.trouble) | frozenset(discussion.other_names),
         linked_flagged=linked_flagged,
     )
+
+
+def could_be_automatic(dna: Mapping[str, Any], vision: Mapping[str, Any]) -> bool:
+    """Whether a remembered barcode and Vision answer are good enough by themselves. The
+    observation still has to be read again to know what else speaks against it."""
+    name = clean_name(str(dna_best(dna).get("name") or ""))
+    return assess(Subject("", 0, ""), dna, vision, Target(0, name)).automatic
 
 
 def _same_day(a: str, b: str) -> bool:

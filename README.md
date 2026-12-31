@@ -16,7 +16,7 @@ Use `./start.sh` from the repo root to launch it. That is the recommended entry 
 - Supervise bulk provisional-name agreements with pause, skip, and review controls
 - Work through an iNaturalist Identify query in a dedicated window with large photos
 - Bulk-disagree to a coarser taxon, or apply MycoMap's autovalidated sequence IDs
-- Identify DNA-barcoded observations where the barcode and MycoMap Vision agree, on iNaturalist or Mushroom Observer, while you watch
+- Identify DNA-barcoded observations where the barcode is a close match and MycoMap Vision finds its name likely, on iNaturalist or Mushroom Observer, while you watch
 - Edit the `Provisional Species Name` and `Species Name Override` observation fields in bulk
 - Discover and durably record DNA-barcode links between observations
 - Find DNA-barcoded observations whose identification votes deserve a second look
@@ -440,6 +440,24 @@ The upper-right **Prefetch** control sets how many batches to analyze ahead
 use your Vision allowance even if you stop early. Prefetching alone never
 marks an observation reviewed or posts an ID.
 
+### A local copy of Vision
+
+If you have a copy of MycoMap Vision on your computer, put its folder under **Settings →
+MycoMap Vision → Local copy of Vision**. `V` and MycoMap Vision Bulk Identify then ask it
+first, which uses no allowance, and ask vision.mycomap.org only when it can't answer. The
+Vision panel says “answered on this computer” when it did.
+
+- The folder needs `serve_local.py` (Vision's API v1 on `127.0.0.1`, at the port in the
+  `PORT` variable), its `.venv/bin/python`, and `local-api.key`.
+- The app starts it at the first question, and vision.mycomap.org answers until it has
+  loaded. It takes about 10 GB of memory, so the app stops it after 20 minutes without
+  questions and on exit. If it is already running, the app uses it and leaves it running.
+- **Observations with a DNA barcode always go to vision.mycomap.org**, as do those the
+  local copy refuses because they have other DNA data or may be going to be sequenced.
+  DNA + Vision ID therefore never uses the local copy.
+- Bulk Identify asks the local copy every two seconds, because each question reads the
+  observation from iNaturalist.
+
 ### DNA + Vision ID
 
 **Action → DNA + Vision ID…** (or its card on the start page) looks through
@@ -450,12 +468,22 @@ iNaturalist, or a sequence on Mushroom Observer. For each one it
 2. asks MycoMap Vision what the photos show, and
 3. scores from 0 to 100 how sure it is that the barcode's name belongs there.
 
-When both give the same name and the score reaches your cutoff (85 unless you change
-it), **it posts the identification without asking and without a comment**. The photos,
+When the barcode's name matches another specimen at 99.5% or better and Vision gives that
+name at least 10%, whether or not it is Vision's first choice, **it posts the
+identification without asking and without a comment**, unless something in the table below
+holds it back. The score is shown but doesn't decide. The photos,
 the score with its reasons, and everyone's IDs and comments are on screen while the ID is
 being posted, and the next observation appears once the site has confirmed it, so that is
-your time to object. Observations below the cutoff are set aside. After the number of automatic IDs you chose, a sound plays and the
-ones set aside come up for you to decide.
+your time to object. The others are set aside. After the number of automatic IDs you
+chose, a sound plays and the ones set aside come up for you to decide.
+
+A run starts with the review list: observations there that look good enough by now are read
+and judged again, and posted before any new ones. They count toward the number you chose.
+One whose ID failed to post, or was taken back, is always left to you.
+
+Each site gets its own spelling of a variety or form: *Amanita muscaria guessowii* on
+iNaturalist, *Amanita muscaria* var. *guessowii* on Mushroom Observer. When iNaturalist has
+a species and a complex with the same name, such as *Tubaria furfuracea*, the species is used.
 
 | Key | Action |
 | --- | --- |
@@ -480,6 +508,10 @@ correct something, but nothing is ever posted from the background: only the obse
 screen is identified. Working ahead uses your Vision allowance early, not more of it, as
 the answers are kept. While no run is going, at most 20 more are prepared.
 
+**When Vision can't be reached**, for example while its server restarts, the app tries again
+for about two and a half minutes. If that isn't enough, the run stops once what was already
+prepared is posted. Press `Space` to go on; no observation is passed over.
+
 **When an ID can't be posted**, the run stops with an alarm and shows the observation with
 a red bar that says what went wrong. `R` tries again, `Esc` leaves it on the review list
 and goes on, and any other choice (another name, skip) settles it too.
@@ -488,7 +520,7 @@ and goes on, and any other choice (another name, skip) settles it too.
 field, or a Mushroom Observer record has an iNaturalist link, the same ID is made there
 at the same time, on Mushroom Observer with an “I'd Call It That” vote. A link can be wrong, so Vision
 looks at that record's own photos first, and they appear after the observation's own to
-compare. If Vision sees a different fungus there, if the dates are more than a day apart,
+compare. If Vision gives the barcode's name less than 10% there, if the dates are more than a day apart,
 or if you called it something else there, the observation waits for you. Accepting it then
 identifies the linked record only if Vision saw the same fungus in both; `L` does it
 anyway. Correcting or deleting the ID does the same on both sites. If the other site
@@ -497,9 +529,10 @@ enter your Mushroom Observer key in the setup even for an iNaturalist run. Each 
 record takes a Vision lookup of its own, once. URLs in notes don't count as links, and
 with several links none is identified.
 
-**The score.** Agreement starts at 100. Vision's doubt takes off up to 40: at 80%
-confidence 92 is left, at 60% 84, at 30% 72. With the default cutoff of 85, a clean
-barcode is therefore posted automatically when Vision is at least 63% sure.
+**The score** shows how strong the evidence is; only “always reviewed” below keeps an
+observation from being identified automatically. When the barcode's name is Vision's first
+choice, it starts at 100 and Vision's doubt takes off up to 40: at 80% confidence 92 is
+left, at 60% 84, at 30% 72. The number is green when the observation qualifies.
 
 | What | Effect |
 | --- | --- |
@@ -509,11 +542,13 @@ barcode is therefore posted automatically when Vision is at least 63% sure.
 | Some close matches have another name | up to −12 |
 | Only one other specimen has the name | −8 |
 | The barcode matches several names, or the 5.8S gene isn't found | −30 / −25, always reviewed |
-| Vision's first choice is another name, here or on the linked record | 5 to 70 in total, always reviewed |
+| Vision lists the barcode's name, but not first | starts at 45 to 70 instead of 100 |
+| Vision gives the barcode's name less than 10% or doesn't list it, here or on the linked record | always reviewed |
 | Someone questions the sequence (mismatch, contamination, swapped tube…), here or on the linked record | −45, always reviewed |
-| Someone proposed another name after the autovalidation comment, or after the sequence was added on Mushroom Observer | −35 |
+| Someone proposed another name after the autovalidation comment, or after the sequence was added on Mushroom Observer | −35, always reviewed |
 | `ID Update Needed` is Yes | −40, always reviewed |
-| A name field on the observation has another name | −25 |
+| A name field on the observation has another name | −25, always reviewed |
+| Vision can't confirm a fungus, the barcode's name isn't a species, or another ITS sequence here has a different name | always reviewed |
 | You already identified it as something else | always reviewed |
 | The name isn't on the site, or would disagree with a more specific ID | always reviewed |
 
@@ -672,7 +707,9 @@ do not prevent later reviews from being reached.
 The autovalidated name is read from `Provisional Species Name`, falling back to
 `Species Name Override` when only that is set, and is matched to an iNaturalist taxon **by
 exact name only**. Autocomplete's near misses are never accepted, because a wrong match
-would post a wrong identification. A name with no matching taxon usually means the
+would post a wrong identification. Varieties and forms are looked up as iNaturalist
+spells them (*Amanita muscaria guessowii*, without "var."), and when a species and a
+complex have the same name, the species is used. A name with no matching taxon usually means the
 provisional name has not been created on iNaturalist yet. Those observations can never be
 posted to, and the **Skip observations whose autovalidated name is not on iNaturalist yet**
 checkbox controls whether they are skipped quietly or listed afterwards so the missing names

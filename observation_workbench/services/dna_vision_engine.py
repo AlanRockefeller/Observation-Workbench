@@ -69,6 +69,8 @@ from observation_workbench.services.dna_vision import (
     name_key,
     same_fungus,
     vision_names,
+    with_ranks,
+    without_rank,
 )
 from observation_workbench.services.dna_vision_store import DNAVisionStore, ReviewedRow
 from observation_workbench.services.identify_session import resolve_viewer_scoped_params
@@ -86,6 +88,7 @@ _DETAIL_BATCH = 20
 _MAX_SEQUENCES = 6
 _MAX_FAILURES_IN_A_ROW = 3
 _VISION_RETRIES = 4
+_OUTAGE_PAUSE = 10  # seconds, doubled each time: about two and a half minutes in all
 
 _ITS_LOCUS = re.compile(r"\bITS[12]?\b|internal transcribed", re.IGNORECASE)
 _MO_URL = re.compile(
@@ -240,13 +243,16 @@ class INatSite:
     def resolve(
         self, name: str, subject: Subject, cancelled: Cancelled
     ) -> tuple[Target | None, str]:
-        """The one active fungal taxon with exactly this name; never a near miss."""
-        wanted = normalize_taxon_name(clean_name(name))
+        """The one active fungal taxon with exactly this name; never a near miss.
+
+        A complex often has the same name as a species in it. The species is meant."""
+        spelling = without_rank(name)
+        wanted = normalize_taxon_name(spelling)
         if not wanted:
             return None, "There is no name to apply"
         if wanted not in self._taxa:
             _check(cancelled)
-            raw = self.client.get_taxa_autocomplete(clean_name(name), per_page=30)
+            raw = self.client.get_taxa_autocomplete(spelling, per_page=30)
             found: dict[int, StudyTaxon] = {}
             for record in raw.get("results") or []:
                 if not isinstance(record, dict) or record.get("is_active") is False:
@@ -262,12 +268,13 @@ class INatSite:
                 ):
                     continue
                 found[taxon.taxon_id] = taxon
-            self._taxa[wanted] = tuple(found.values())
+            taxa = tuple(found.values())
+            self._taxa[wanted] = tuple(t for t in taxa if t.rank != "complex") or taxa
         taxa = self._taxa[wanted]
         if not taxa:
-            return None, f"{clean_name(name)} isn't an active iNaturalist name"
+            return None, f"{spelling} isn't an active iNaturalist name"
         if len(taxa) > 1:
-            return None, f"iNaturalist has {len(taxa)} fungi called {clean_name(name)}"
+            return None, f"iNaturalist has {len(taxa)} fungi called {spelling}"
         taxon = taxa[0]
         coarser = (
             taxon.taxon_id != subject.current_taxon_id
@@ -304,6 +311,7 @@ def subject_from_inat(
             current=ident.current,
             disagreement=ident.is_disagreement,
             is_mine=bool(mine) and ident.user_login.casefold() == mine,
+            rank=ident.taxon.rank if ident.taxon else "",
         )
         for ident in obs.all_identifications
     ]
@@ -500,19 +508,19 @@ class MOSite:
                 return Target(remark.taxon_id, remark.name), ""
         if wanted not in self._names:
             cleaned = clean_name(name)
-            spellings = [cleaned]
+            spellings = with_ranks(name)
             code = re.fullmatch(r"(\S+) sp\. '(.+)'", cleaned)
             if code:
                 spellings.append(f'{code[1]} "sp-{code[2]}"')
             found: list[dict[str, Any]] = []
             for spelling in spellings:
                 try:
-                    found = self.client.names_matching(spelling, cancelled)
+                    found = [*found, *self.client.names_matching(spelling, cancelled)]
                 except MOAPIError as exc:
                     if exc.error_code == "ambiguousname":
                         return None, f"Mushroom Observer has several names spelled {cleaned}"
                     raise
-                if found:
+                if found and code:
                     break
             self._names[wanted] = found
         records = [
@@ -710,6 +718,8 @@ class DNAVisionEngine:
     # The other site, to judge and later identify linked records there. None without
     # an account on it.
     other: Site | None = None
+    # Always vision.mycomap.org, never a local copy: these finds are barcoded, and
+    # those must be asked there (services/local_vision.py).
     vision: Any = field(default_factory=MycomapVisionClient)
     # Seconds to wait before the next Vision request, and a note that one started.
     vision_delay: Callable[[], float] = lambda: 0.0
@@ -723,6 +733,7 @@ class DNAVisionEngine:
         self._pages: Iterator[list[int]] | None = None
         self._loaded: dict[int, Subject] = {}
         self._tried: set[int] = set()
+        self._again: set[int] = set()  # already waiting for review, being judged again
         self._finished = False
         self._failures = 0
         self._walk_lock = threading.RLock()
@@ -742,6 +753,15 @@ class DNAVisionEngine:
             self._loaded.pop(obs_id, None)
             self._put_back(obs_id)
             self._finished = False
+
+    def recheck(self, ids: Iterable[int]) -> None:
+        """Prepare these before anything else, though they are on the reviewed list."""
+        with self._walk_lock:
+            wanted = [i for i in ids if i not in self._queue]
+            for obs_id in wanted:
+                self._loaded.pop(obs_id, None)
+            self._again.update(wanted)
+            self._queue[:0] = wanted
 
     # -- the walk ---------------------------------------------------------
 
@@ -837,8 +857,8 @@ class DNAVisionEngine:
                 subject, store_module.NOT_ITS, "Its sequence isn't a readable ITS barcode"
             )
         name = str(dna.get("name") or "") if dna["status"] == "named" else ""
-        if name and any(
-            name_key(r.name) == name_key(name) for r in subject.my_identifications
+        if name and subject.already_mine(
+            name, lambda: self.site.resolve(name, subject, cancelled)[0]
         ):
             # Vision could only agree or be outvoted; either way there's nothing to post.
             return self._pass_over(
@@ -854,7 +874,10 @@ class DNAVisionEngine:
         return self._judge(subject, dna, vision, cancelled)
 
     def _pass_over(self, subject: Subject, status: str, why: str) -> None:
-        self.store.save(self.site.source, self.site.account, subject.obs_id, status=status)
+        # One that was waiting for review may be in the user's hands by now, so what
+        # becomes of it is the window's decision.
+        if subject.obs_id not in self._again:
+            self.store.save(self.site.source, self.site.account, subject.obs_id, status=status)
         self.events.passed_over(subject.obs_id, status, why)
 
     def _judge(
@@ -984,7 +1007,11 @@ class DNAVisionEngine:
     def ask_vision(
         self, obs_id: int, cancelled: Cancelled, *, source: str = ""
     ) -> dict[str, Any]:
-        """Vision's answer: ours from before, one it kept, or a new one."""
+        """Vision's answer: ours from before, one it kept, or a new one.
+
+        Waits out a restart of the server. If it stays away longer, :class:`EngineBlocked`
+        stops the run, and the observation keeps its place in the queue.
+        """
         source = source or self.site.source
         with self._vision_lock:
             asking = self._asking.setdefault((source, obs_id), threading.Lock())
@@ -997,13 +1024,15 @@ class DNAVisionEngine:
         if stored is not None:
             return stored
         result = None
+        check_kept = True
         for attempt in range(_VISION_RETRIES + 1):
             token = self.vision_token()
             if not token:
                 raise EngineBlocked("Add your MycoMap Vision token under Settings → MycoMap Vision.")
             try:
-                if attempt == 0:
+                if check_kept:
                     result = self.vision.kept_answer(source, obs_id, token)
+                    check_kept = False
                 if result is None:
                     self._take_turn(cancelled)
                     result = self.vision.identify(source, obs_id, token)
@@ -1011,10 +1040,21 @@ class DNAVisionEngine:
             except MycomapVisionError as exc:
                 if exc.code == "quota_exceeded" or exc.status_code in {401, 402, 403}:
                     raise EngineBlocked(str(exc)) from exc
-                if exc.status_code not in {429, 503} or attempt == _VISION_RETRIES:
+                outage = exc.code == "unreachable" or exc.status_code in {502, 504}
+                if outage and attempt == _VISION_RETRIES:
+                    raise EngineBlocked(str(exc)) from exc
+                if not outage and (
+                    exc.status_code not in {429, 503} or attempt == _VISION_RETRIES
+                ):
                     raise
-                pause = max(5, min(exc.retry_after_seconds or 30, 120))
-                self.events.progress(f"MycoMap Vision is busy; trying again in {pause} s…")
+                if outage:
+                    # It may have answered before the connection broke. Its kept answer is
+                    # free; asking anew would use the allowance twice.
+                    check_kept = True
+                    pause, trouble = _OUTAGE_PAUSE * 2**attempt, "can't be reached"
+                else:
+                    pause, trouble = max(5, min(exc.retry_after_seconds or 30, 120)), "is busy"
+                self.events.progress(f"MycoMap Vision {trouble}; trying again in {pause} s…")
                 self._wait(pause, cancelled)
         assert result is not None
         self.events.usage(result)

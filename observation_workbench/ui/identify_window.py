@@ -50,9 +50,9 @@ from PySide6.QtWidgets import (
 )
 
 from observation_workbench.api.client import INatClient
-from observation_workbench.api.mycomap_vision import MycomapVisionClient
 from observation_workbench.api.parsers import parse_observation
 from observation_workbench.models import StudyObservation, StudyTaxon
+from observation_workbench.services import local_vision
 from observation_workbench.services.action_plan import (
     ACTION_COMMENT,
     STATE_DONE,
@@ -95,6 +95,7 @@ from observation_workbench.services.prefetcher import (
     ImagePrefetcher,
     ImageRequestMode,
 )
+from observation_workbench.services.visual_bulk_id import observation_has_dna_barcode
 from observation_workbench.services.vision_taxonomy import (
     VisionTaxonCandidate,
     VisionTaxonResolution,
@@ -316,12 +317,16 @@ class _MycomapVisionWorker(QRunnable):
     """Run one Vision lookup without blocking or retaining UI objects."""
 
     def __init__(
-        self, observation_id: int, token: str, *, stop_events: tuple[threading.Event, ...] = ()
+        self,
+        observation_id: int,
+        lookup: Callable[[int], dict],
+        *,
+        stop_events: tuple[threading.Event, ...] = (),
     ) -> None:
         super().__init__()
         self.setAutoDelete(True)
         self._observation_id = int(observation_id)
-        self._token = token
+        self._lookup = lookup
         self._stop_events = stop_events
         self.signals = _MycomapVisionSignals()
 
@@ -330,10 +335,7 @@ class _MycomapVisionWorker(QRunnable):
             if any(event.is_set() for event in self._stop_events):
                 self.signals.failed.emit(self._observation_id, RuntimeError("Vision lookup stopped"))
                 return
-            result = MycomapVisionClient().identify_inat(
-                self._observation_id,
-                self._token,
-            )
+            result = self._lookup(self._observation_id)
             self.signals.loaded.emit(self._observation_id, result)
         except Exception as exc:
             self.signals.failed.emit(self._observation_id, exc)
@@ -1224,7 +1226,13 @@ class IdentifyWindow(QMainWindow):
             self._vision_family_generations.get(observation_id, 0) + 1
         )
         self._vision_family_pending_generations.pop(observation_id, None)
-        worker = _MycomapVisionWorker(observation_id, token)
+        lookup = partial(
+            local_vision.identify_inat,
+            token=token,
+            local=local_vision.shared_local_vision(self._settings.local_vision_folder),
+            barcoded=observation_has_dna_barcode(item.observation),
+        )
+        worker = _MycomapVisionWorker(observation_id, lookup)
         signals = worker.signals
         self._vision_live_signals.add(signals)
         signals.loaded.connect(

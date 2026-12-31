@@ -106,6 +106,14 @@ def tidy_name(name: str) -> str:
     return published[1] if published else name
 
 
+# Second or third words that make a name something other than a variety's.
+_NOT_EPITHETS = r"(?:sp|cf|aff|nr|near|sect|section|group|complex|clade|aggregate|agg|lineage|sensu)"
+# "Lentaria pinicola robusta": iNaturalist writes varieties and forms without the rank.
+_BARE_VARIETY = re.compile(
+    rf"[A-Z][a-z]+ (?!{_NOT_EPITHETS} )[a-z][a-z-]+ (?!{_NOT_EPITHETS}$)[a-z][a-z-]+"
+)
+
+
 def name_kind(name: str) -> str:
     """species, provisional, group (sp., cf., a section or a complex) or genus."""
     if re.search(_QUOTES, name):
@@ -113,6 +121,8 @@ def name_kind(name: str) -> str:
     if re.fullmatch(r"[A-Z][a-z]+", name):
         return "genus"
     if re.fullmatch(r"[A-Z][a-z]+ [a-z][a-z-]+(?: (?:var|subsp|ssp|f)\. [a-z][a-z-]+)?", name):
+        return "species"
+    if _BARE_VARIETY.fullmatch(name):
         return "species"
     return "group"
 

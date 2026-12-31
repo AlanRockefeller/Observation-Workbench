@@ -8,9 +8,12 @@ from pathlib import Path
 from unittest import mock
 
 from dna_vision_fakes import (
+    GUESSOWII,
     LOGIN,
     MUSCARIA,
     PANTHERINA,
+    TUBARIA,
+    TUBARIA_COMPLEX,
     FakeGenBank,
     FakeINat,
     FakeMO,
@@ -86,7 +89,7 @@ class INatEngineTests(EngineCase):
         found = self.drain(self.engine(site, seen))
         self.assertEqual([p.obs_id for p in found], [3, 2, 1])
         self.assertEqual(found[0].target.taxon_id, MUSCARIA["id"])
-        self.assertTrue(found[0].assessment.automatic(85))
+        self.assertTrue(found[0].assessment.automatic)
         # Nothing was marked reviewed, so another run finds them, without asking Vision.
         self.assertEqual(len(self.drain(self.engine(site, seen))), 3)
         self.assertEqual(seen.asked, [3, 2, 1])
@@ -122,6 +125,39 @@ class INatEngineTests(EngineCase):
         engine.restart()
         self.assertEqual(engine.next(running).obs_id, 99)
 
+    def test_a_variety_is_found_without_its_rank(self):
+        site = self.site(observation(1, its(1)))
+        name = "Amanita muscaria var. guessowii"
+        (prepared,) = self.drain(self.engine(site, FakeVision({1: vision((name, 0.8))}), dna(name)))
+        self.assertEqual((prepared.target.taxon_id, prepared.target.name), (GUESSOWII["id"], GUESSOWII["name"]))
+        self.assertTrue(prepared.assessment.automatic, prepared.assessment.review_reasons)
+
+    def test_the_species_rather_than_the_complex_of_the_same_name(self):
+        site = self.site(observation(1, its(1), TUBARIA_COMPLEX))
+        name = TUBARIA["name"]
+        (prepared,) = self.drain(self.engine(site, FakeVision({1: vision((name, 0.8))}), dna(name)))
+        self.assertEqual((prepared.target.taxon_id, prepared.target.rank), (TUBARIA["id"], "species"))
+        self.assertIsNone(prepared.target.disagreement)
+        self.assertTrue(prepared.assessment.automatic, prepared.assessment.review_reasons)
+
+    def test_a_complex_without_a_species_of_its_name_is_still_found(self):
+        site = self.site(observation(1, its(1)))
+        subject = site.load([1], running)[1]
+        with mock.patch.object(self.inat, "get_taxa_autocomplete", return_value={"results": [TUBARIA_COMPLEX]}):
+            self.assertEqual(site.resolve(TUBARIA["name"], subject, running)[0].taxon_id, TUBARIA_COMPLEX["id"])
+
+    def test_your_id_of_the_complex_isnt_the_species(self):
+        name = TUBARIA["name"]
+        site = self.site(
+            observation(1, its(1), identifications=[ident(LOGIN, TUBARIA_COMPLEX)]),
+            observation(2, its(2), identifications=[ident(LOGIN, TUBARIA)]),
+        )
+        (prepared,) = self.drain(self.engine(site, FakeVision({1: vision((name, 0.8))}), dna(name)))
+        self.assertEqual((prepared.obs_id, prepared.target.taxon_id), (1, TUBARIA["id"]))
+        self.assertFalse(prepared.assessment.automatic)
+        self.assertIn("(complex)", " ".join(prepared.assessment.review_reasons))
+        self.assertEqual([p[:2] for p in self.passed], [(2, status.ALREADY)])
+
     def test_your_own_matching_id_is_passed_over_without_vision(self):
         mine = observation(1, its(1), identifications=[ident(LOGIN, MUSCARIA)])
         seen = FakeVision({})
@@ -132,7 +168,7 @@ class INatEngineTests(EngineCase):
     def test_your_other_id_goes_to_review(self):
         mine = observation(1, its(1), identifications=[ident(LOGIN, PANTHERINA)])
         (prepared,) = self.drain(self.engine(self.site(mine), FakeVision({1: GOOD})))
-        self.assertFalse(prepared.assessment.automatic(1))
+        self.assertFalse(prepared.assessment.automatic)
 
     def test_a_sequence_that_is_not_its_costs_no_vision(self):
         none = {"status": "none", "others": []}
@@ -159,6 +195,47 @@ class INatEngineTests(EngineCase):
             engine.next(running)
         seen.answers[1] = GOOD
         self.assertEqual(engine.next(running).obs_id, 1)
+
+    def outage(self, failures, *, kept_after=None):
+        """An engine whose Vision breaks off that many times, and the pauses it makes."""
+        seen = FakeVision({1: GOOD, 2: GOOD, 3: GOOD, 4: GOOD})
+        errors = [
+            MycomapVisionError("Bad gateway", status_code=502),
+            MycomapVisionError("Gateway timeout", status_code=504),
+            MycomapVisionError("Unreachable", code="unreachable"),
+        ]
+        broken = [errors[i % 3] for i in range(failures)]
+        identify = seen.identify
+
+        def ask(source, obs_id, token):
+            if broken:
+                seen.kept.update(kept_after or {})
+                raise broken.pop(0)
+            return identify(source, obs_id, token)
+
+        seen.identify = ask
+        engine = self.engine(self.site(*(observation(i, its(i)) for i in range(1, 5))), seen)
+        pauses = []
+        engine._wait = lambda seconds, _cancelled: pauses.append(seconds)
+        return engine, seen, pauses
+
+    def test_a_restart_of_the_server_is_waited_out(self):
+        engine, _seen, pauses = self.outage(3)
+        self.assertEqual([p.obs_id for p in self.drain(engine)], [4, 3, 2, 1])
+        self.assertEqual((pauses, self.passed), ([10, 20, 40], []))
+
+    def test_an_answer_kept_during_the_outage_is_not_asked_for_again(self):
+        engine, seen, _pauses = self.outage(1, kept_after={4: GOOD})
+        self.assertEqual(engine.next(running).obs_id, 4)
+        self.assertEqual(seen.asked, [])
+
+    def test_a_long_outage_stops_and_loses_nothing(self):
+        engine, _seen, pauses = self.outage(5)
+        with self.assertRaises(EngineBlocked):
+            engine.next(running)
+        self.assertEqual(pauses, [10, 20, 40, 80])
+        self.assertEqual([p.obs_id for p in self.drain(engine)], [4, 3, 2, 1])
+        self.assertEqual(self.passed, [])
 
     def test_one_failure_is_passed_over_and_left_for_another_run(self):
         seen = FakeVision({2: MycomapVisionError("Timed out"), 1: GOOD})
@@ -234,7 +311,7 @@ class MOEngineTests(EngineCase):
                 site.client.observations_by_id[1]["external_links"] = link_to_inat(501)
             seen = FakeVision({1: GOOD, 500: there, 501: there})
             (prepared,) = self.drain(self.engine(site, seen, other=inat))
-            self.assertEqual((prepared.linked.same, prepared.assessment.automatic(85)), (same, same))
+            self.assertEqual((prepared.linked.same, prepared.assessment.automatic), (same, same))
             self.assertEqual(prepared.linked.target.taxon_id, MUSCARIA["id"])
 
     def test_a_shared_linked_record_uses_vision_once(self):
@@ -289,7 +366,7 @@ class MOEngineTests(EngineCase):
             return dna() if bases == its(1) else dna("Russula emetica")
 
         (prepared,) = self.drain(self.engine(site, FakeVision({1: GOOD}), answer))
-        self.assertFalse(prepared.assessment.automatic(1))
+        self.assertFalse(prepared.assessment.automatic)
 
     def test_my_vote_counts_as_my_id(self):
         voted = mo_observation(
@@ -299,6 +376,12 @@ class MOEngineTests(EngineCase):
         )
         self.assertEqual(self.drain(self.engine(self.site(voted), FakeVision({}))), [])
         self.assertEqual(self.passed[0][1], status.ALREADY)
+
+    def test_a_variety_spelled_as_on_inaturalist(self):
+        site = self.site(mo_observation(1, [{"id": 1, "bases": its(1)}]))
+        subject = site.load([1], running)[1]
+        self.mo.name_records.append(mo_name(31, "Amanita muscaria var. guessowii"))
+        self.assertEqual(site.resolve("Amanita muscaria guessowii", subject, running)[0].taxon_id, 31)
 
     def test_deprecated_and_missing_names(self):
         site = self.site(mo_observation(1, [{"id": 1, "bases": its(1)}]))

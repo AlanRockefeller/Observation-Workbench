@@ -446,7 +446,7 @@ class AppSettings:
     def dna_vision_state(self) -> dict:
         """Setup choices for DNA + Vision ID (JSON object).
 
-        Keys: ``source`` ("inat" or "mo"), ``cutoff``, ``auto_count`` (ints),
+        Keys: ``source`` ("inat" or "mo"), ``auto_count`` (int),
         ``url``, ``mo_observer`` (str) and ``sound`` (bool). What was already
         reviewed is not here but in ``dna_vision.db``.
         """
@@ -788,6 +788,16 @@ class AppSettings:
             self._s.setValue("auth/mycomap_vision_token", token)
         else:
             self._s.remove("auth/mycomap_vision_token")
+        self.sync()
+
+    @property
+    def local_vision_folder(self) -> str:
+        """Folder of a local copy of Vision (services/local_vision.py), or ""."""
+        return self._s.value("vision/local_folder", "", type=str).strip()
+
+    @local_vision_folder.setter
+    def local_vision_folder(self, value: str) -> None:
+        self._s.setValue("vision/local_folder", str(value or "").strip())
         self.sync()
 
     # DNA linking stores only UI preferences here. Durable scan/review/write

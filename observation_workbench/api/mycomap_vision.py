@@ -28,6 +28,12 @@ class MycomapVisionError(RuntimeError):
 class MycomapVisionClient:
     """Small API boundary; methods are intended to run in ``QRunnable``s."""
 
+    def __init__(
+        self, base_url: str = BASE_URL, *, timeout: httpx.Timeout = DEFAULT_TIMEOUT
+    ) -> None:
+        self._base_url = base_url
+        self._timeout = timeout
+
     def identify_inat(
         self,
         observation_id: int,
@@ -58,7 +64,7 @@ class MycomapVisionClient:
             token,
             json=payload,
             # Vision reads MO photos 5 seconds apart, and up to 10 of them.
-            timeout=MO_TIMEOUT if source == "mo" else DEFAULT_TIMEOUT,
+            timeout=MO_TIMEOUT if source == "mo" else self._timeout,
         )
 
     def kept_answer(
@@ -67,7 +73,7 @@ class MycomapVisionClient:
         """The answer Vision already holds, which costs no allowance, or None."""
         path = f"answers/{_source(source)}/{_positive_id(observation_id)}"
         try:
-            return self._request("GET", path, token, timeout=DEFAULT_TIMEOUT)
+            return self._request("GET", path, token, timeout=self._timeout)
         except MycomapVisionError as exc:
             if exc.status_code == 404:
                 return None
@@ -82,7 +88,7 @@ class MycomapVisionClient:
         try:
             response = httpx.request(
                 method,
-                f"{BASE_URL}/{path}",
+                f"{self._base_url}/{path}",
                 headers={
                     "Authorization": f"Bearer {credential}",
                     "Accept": "application/json",
@@ -90,13 +96,14 @@ class MycomapVisionClient:
                 json=json,
                 timeout=timeout,
             )
-        except httpx.TimeoutException as exc:
+        except (httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout) as exc:
             raise MycomapVisionError(
                 "MycoMap Vision did not answer before the request timed out."
             ) from exc
         except httpx.HTTPError as exc:
             raise MycomapVisionError(
-                "MycoMap Vision could not be reached. Check the network and try again."
+                "MycoMap Vision could not be reached. Check the network and try again.",
+                code="unreachable",
             ) from exc
 
         if not response.is_success:
