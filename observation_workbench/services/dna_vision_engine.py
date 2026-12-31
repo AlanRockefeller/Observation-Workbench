@@ -723,6 +723,7 @@ class DNAVisionEngine:
         self._pages: Iterator[list[int]] | None = None
         self._loaded: dict[int, Subject] = {}
         self._tried: set[int] = set()
+        self._again: set[int] = set()  # already waiting for review, being judged again
         self._finished = False
         self._failures = 0
         self._walk_lock = threading.RLock()
@@ -742,6 +743,15 @@ class DNAVisionEngine:
             self._loaded.pop(obs_id, None)
             self._put_back(obs_id)
             self._finished = False
+
+    def recheck(self, ids: Iterable[int]) -> None:
+        """Prepare these before anything else, though they are on the reviewed list."""
+        with self._walk_lock:
+            wanted = [i for i in ids if i not in self._queue]
+            for obs_id in wanted:
+                self._loaded.pop(obs_id, None)
+            self._again.update(wanted)
+            self._queue[:0] = wanted
 
     # -- the walk ---------------------------------------------------------
 
@@ -854,7 +864,10 @@ class DNAVisionEngine:
         return self._judge(subject, dna, vision, cancelled)
 
     def _pass_over(self, subject: Subject, status: str, why: str) -> None:
-        self.store.save(self.site.source, self.site.account, subject.obs_id, status=status)
+        # One that was waiting for review may be in the user's hands by now, so what
+        # becomes of it is the window's decision.
+        if subject.obs_id not in self._again:
+            self.store.save(self.site.source, self.site.account, subject.obs_id, status=status)
         self.events.passed_over(subject.obs_id, status, why)
 
     def _judge(

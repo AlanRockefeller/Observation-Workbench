@@ -596,6 +596,13 @@ def assess(
     )
 
 
+def could_be_automatic(dna: Mapping[str, Any], vision: Mapping[str, Any]) -> bool:
+    """Whether a remembered barcode and Vision answer are good enough by themselves. The
+    observation still has to be read again to know what else speaks against it."""
+    name = clean_name(str(dna_best(dna).get("name") or ""))
+    return assess(Subject("", 0, ""), dna, vision, Target(0, name)).automatic
+
+
 def _same_day(a: str, b: str) -> bool:
     """Dates may be a day apart: the sites handle time zones differently."""
     try:

@@ -57,6 +57,7 @@ from observation_workbench.services.dna_vision import (
     Photo,
     Remark,
     Target,
+    could_be_automatic,
     dna_best,
     name_key,
     same_name,
@@ -294,6 +295,7 @@ class DNAVisionWindow(QMainWindow):
         self.items: dict[int, QListWidgetItem] = {}
         self.current: _Entry | None = None
         self.ready: deque[Prepared] = deque()  # prepared and good enough to post
+        self.again: set[int] = set()  # waiting for review, and being judged again
         self.posting: _Entry | None = None  # on screen, its IDs under way
         self.problems: list[_Entry] = []  # failed posts that the user must settle
         self.exhausted = False
@@ -764,11 +766,60 @@ class DNAVisionWindow(QMainWindow):
             usage=lambda result: self.signals.usage.emit(vision_bulk_id.usage_text(result)),
         )
         if self.automatic:
+            self._recheck_waiting()
             self._advance()
         else:
             self._finish_run("")
 
     # -- the automatic run ----------------------------------------------------
+
+    def _untouched(self, entry: _Entry) -> bool:
+        """It waits for review only because of how it was judged. Nothing was tried that
+        failed or that the user took back, and the user isn't busy with it."""
+        return (
+            entry.status == status.NEEDS_REVIEW
+            and not (entry.busy or entry.note or entry.error or entry.written)
+            and not entry.write_ref
+            and entry.mirror is None
+            and not (self.looking is not None and entry is self.current)
+        )
+
+    def _usable(self, prepared: Prepared) -> bool:
+        """False once the user has dealt with it themselves."""
+        entry = self.entries.get(prepared.obs_id)
+        return entry is None or self._untouched(entry)
+
+    def _recheck_waiting(self) -> None:
+        """Judge again what was set aside but looks good enough now, before looking for
+        new observations. The rules may have changed, or a doubt been cleared up."""
+        coming = self.again | {p.obs_id for p in self.ready}
+        ids = []
+        for entry in self._waiting():
+            if entry.obs_id in coming or not self._untouched(entry):
+                continue
+            if entry.prepared is not None:
+                good = entry.prepared.assessment.automatic
+            else:
+                good = entry.row is not None and could_be_automatic(
+                    entry.row.evidence.get("dna") or {},
+                    self.store.vision_answer(entry.source, entry.obs_id) or {},
+                )
+            if good:
+                ids.append(entry.obs_id)
+        if ids:
+            self.again.update(ids)
+            self.engine.recheck(ids)
+            self.exhausted = False
+
+    def _next_ready(self) -> Prepared | None:
+        """Those from the review list go before new ones."""
+        for index, prepared in enumerate(self.ready):
+            if prepared.obs_id in self.entries:
+                del self.ready[index]
+                return prepared
+        if self.ready and not (self.again and self.working):
+            return self.ready.popleft()
+        return None
 
     def _fill(self) -> None:
         """Keep the workers busy preparing observations. They never post."""
@@ -788,11 +839,19 @@ class DNAVisionWindow(QMainWindow):
                     log.debug("First photo failed", exc_info=True)
             return prepared
 
+        self.ready = deque(p for p in self.ready if self._usable(p))
+
+        def ahead() -> int:
+            # New ones that are ready mustn't keep those from the review list waiting.
+            if self.again:
+                return sum(p.obs_id in self.entries for p in self.ready)
+            return len(self.ready)
+
         while (
             not self.exhausted
             and not self.blocked
             and self.working < _WORKERS
-            and len(self.ready) + self.working < _AHEAD
+            and ahead() + self.working < _AHEAD
             and (running or self.idle_budget > 0)
         ):
             if not running:
@@ -809,10 +868,13 @@ class DNAVisionWindow(QMainWindow):
             count = f"{self.auto_done} observation" + ("" if self.auto_done == 1 else "s")
             self._finish_run(f"{count} identified automatically.")
             return
-        while self.ready:
-            prepared = self.ready.popleft()
+        while (prepared := self._next_ready()) is not None:
+            if not self._usable(prepared):
+                continue
             if time.monotonic() - prepared.made_at > _STALE_SECONDS:
                 self.exhausted = False
+                if prepared.obs_id in self.entries:
+                    self.again.add(prepared.obs_id)
                 self.engine.requeue(prepared.obs_id)
             else:
                 self._accept(prepared)
@@ -835,8 +897,12 @@ class DNAVisionWindow(QMainWindow):
 
     def _prepared(self, prepared: Prepared | None) -> None:
         self.working -= 1
+        if prepared is not None:
+            self.again.discard(prepared.obs_id)
         if prepared is None:
             self.exhausted = True
+        elif not self._usable(prepared):
+            pass  # the user got to it first
         elif prepared.assessment.automatic:
             self.ready.append(prepared)
             for photo in self._all_photos(prepared):
@@ -857,15 +923,17 @@ class DNAVisionWindow(QMainWindow):
     def _new_entry(self, prepared: Prepared) -> _Entry:
         """Saved before anything is posted, so a crash loses nothing."""
         target = prepared.target
-        entry = _Entry(
-            prepared.obs_id,
-            status.NEEDS_REVIEW,
-            prepared.assessment.dna_name,
-            target.taxon_id if target else 0,
-            prepared.assessment.score,
-            source=self.config.source,
-            account=self.account,
-        )
+        entry = self.entries.get(prepared.obs_id)
+        if entry is None:
+            entry = _Entry(
+                prepared.obs_id,
+                status.NEEDS_REVIEW,
+                source=self.config.source,
+                account=self.account,
+            )
+        entry.name = prepared.assessment.dna_name
+        entry.taxon_id = target.taxon_id if target else 0
+        entry.score = prepared.assessment.score
         self._attach(entry, prepared)
         self.entries[entry.obs_id] = entry
         self._save(
@@ -893,6 +961,7 @@ class DNAVisionWindow(QMainWindow):
     def _set_aside(self, prepared: Prepared) -> None:
         entry = self._new_entry(prepared)
         self._place(entry)
+        self._redraw(entry)
         self._tell(f"#{entry.obs_id} set aside for you: {self._why(entry)}")
         for photo in self._all_photos(prepared):
             self._warm_photo(photo)
@@ -964,6 +1033,7 @@ class DNAVisionWindow(QMainWindow):
             if self.exhausted:
                 self.exhausted = False
                 self.engine.restart()
+            self._recheck_waiting()
             self._resume()
         elif self.paused:
             self._resume()
@@ -1117,6 +1187,10 @@ class DNAVisionWindow(QMainWindow):
                 if values["status"] == status.REMOVED:
                     values["name"] = ""
                 values["status"] = status.LINKED
+        elif values.get("status") == status.NEEDS_REVIEW and "evidence" not in values:
+            # Something was tried and failed, or was taken back. Runs in later sessions
+            # leave it to the user, too.
+            values["write_ref"] = {**values.get("write_ref", entry.write_ref or {}), "tried": True}
         self.store.save(entry.source, entry.account, entry.obs_id, **values)
 
     def _post(
@@ -1919,8 +1993,10 @@ class DNAVisionWindow(QMainWindow):
             entry.loading = False
             for photo in self._all_photos(prepared):
                 self._warm_photo(photo)
-            self._attach(entry, prepared)
-            if entry.status == status.NEEDS_REVIEW:
+            newer = entry.prepared is not None  # a run got to it meanwhile
+            if not newer:
+                self._attach(entry, prepared)
+            if entry.status == status.NEEDS_REVIEW and not newer:
                 entry.score = prepared.assessment.score
                 entry.name = prepared.assessment.dna_name or entry.name
                 self._save(entry, score=entry.score, evidence=prepared.evidence())
@@ -2023,6 +2099,16 @@ class DNAVisionWindow(QMainWindow):
             self.failed += 1  # not on the reviewed list, so a later run tries again
         else:
             self.passed += 1
+        self.again.discard(obs_id)
+        entry = self.entries.get(obs_id)
+        if entry is not None and self._untouched(entry) and outcome != "failed":
+            if outcome == status.ALREADY:
+                entry.status = outcome
+                self._save(entry, status=outcome)
+            else:
+                entry.note = why
+            self._place(entry)
+            self._redraw(entry)
         self.statusBar().showMessage(f"#{obs_id} passed over: {why}", 15000)
         self._refresh_titles()
 
@@ -2163,6 +2249,11 @@ class DNAVisionWindow(QMainWindow):
         if assessment.review_reasons and entry.status == status.NEEDS_REVIEW:
             reasons = "".join(f"<li>{esc(r)}</li>" for r in assessment.review_reasons)
             parts.append(f"<h3 style='color:{AMBER}'>Why it needs you</h3><ul>{reasons}</ul>")
+        if assessment.automatic and self._untouched(entry):
+            parts.append(
+                f"<h3 style='color:{GREEN}'>Good enough to post automatically</h3>"
+                "<p>The next run does that, or press Enter now.</p>"
+            )
         rows = "".join(
             f"<tr><td align='right'><b>{line.points:+d}</b>&nbsp;</td><td>{esc(line.label)}</td></tr>"
             for line in assessment.lines

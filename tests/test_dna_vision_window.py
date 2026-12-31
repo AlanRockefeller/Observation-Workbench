@@ -174,6 +174,93 @@ class INatWindowTests(WindowCase):
         self.assertEqual(self.store.get("inat", LOGIN, 1).status, status.APPROVED)
         self.assertEqual(self.inat.mine(1), [("Amanita muscaria", True)])
 
+    def waiting(self, *ids, seen=GOOD, **values):
+        """Set aside by an earlier session."""
+        for obs_id in ids:
+            self.store.save(
+                "inat", LOGIN, obs_id, status=status.NEEDS_REVIEW, name="Amanita muscaria", score=60,
+                evidence={"dna": dna(), "assessment": {"score": 60, "review_reasons": ["an old rule"]}}, **values,
+            )
+            self.store.save_vision_answer("inat", obs_id, seen)
+
+    def test_a_run_starts_with_what_is_waiting_and_good_enough(self):
+        self.waiting(1, 2)
+        self.waiting(3, seen=POOR)
+        window = self.start({i: GOOD for i in (8, 9)}, *(observation(i, its(i)) for i in (1, 2, 3, 8, 9)), count=3)
+        self.until(lambda: self.settled(window))
+        posted = [w[1] for w in self.inat.writes]
+        self.assertEqual((set(posted[:2]), len(posted)), ({1, 2}, 3))
+        self.assertIn(posted[2], (8, 9))
+        self.assertEqual(self.store.get("inat", LOGIN, 1).status, status.IDENTIFIED)
+        self.assertEqual(self.store.get("inat", LOGIN, 3).status, status.NEEDS_REVIEW)
+        self.assertEqual((window.review_list.count(), window.done_list.count()), (1, 3))
+        self.assertFalse({1, 2, 3} & set(self.seen.asked))
+
+    def test_waiting_ones_go_before_new_ones_that_are_ready(self):
+        ids = range(1, 15)
+        window = self.start({i: GOOD for i in ids}, *(observation(i, its(i)) for i in ids), observation(20, its(20)), count=1)
+        self.until(lambda: self.settled(window) and len(window.ready) == ui._AHEAD)
+        self.waiting(20)
+        row = self.store.get("inat", LOGIN, 20)
+        window.entries[20] = ui._Entry(20, row.status, row.name, row=row, account=LOGIN)
+        window._place(window.entries[20])
+        window._toggle_run()
+        self.until(lambda: self.settled(window))
+        self.assertEqual([w[1] for w in self.inat.writes][1:], [20])
+
+    def test_a_waiting_one_is_judged_as_it_is_now(self):
+        self.waiting(1, 2, 3)
+        window = self.start(
+            {},
+            observation(1, its(1), identifications=[ident(LOGIN, PANTHERINA)]),
+            observation(2, its(2), identifications=[ident(LOGIN, MUSCARIA)]),
+            # 3 is gone from the site
+        )
+        self.until(lambda: self.settled(window))
+        self.assertEqual(self.inat.writes, [])
+        states = {i: self.store.get("inat", LOGIN, i).status for i in (1, 2, 3)}
+        self.assertEqual(states, {1: status.NEEDS_REVIEW, 2: status.ALREADY, 3: status.NEEDS_REVIEW})
+        self.assertIn("You already identified", window.entries[1].prepared.assessment.review_reasons[0])
+
+    def test_what_failed_or_was_taken_back_is_left_to_the_user(self):
+        window = self.start({1: GOOD}, observation(1, its(1)))
+        self.inat.refuse_posts = True
+        self.until(lambda: window.problems)
+        window._leave()
+        self.until(lambda: self.settled(window))
+        self.inat.refuse_posts = False
+        window._toggle_run()
+        self.until(lambda: self.settled(window))
+        window.close()
+        # Nor does the next session try it again by itself.
+        again = self.build("inat", INatSite(self.inat, LOGIN, lambda: "jwt"), self.seen)
+        self.until(lambda: self.settled(again))
+        self.assertEqual(self.inat.mine(1), [])
+        self.assertEqual(self.store.get("inat", LOGIN, 1).status, status.NEEDS_REVIEW)
+
+    def beaten_to_it(self, act):
+        """A waiting one is ready to post when the user settles it; then a run starts."""
+        self.waiting(1)
+        window = self.start({}, observation(1, its(1)))
+        with mock.patch.object(window, "_next_ready", return_value=None):
+            self.until(lambda: window.ready and self.settled(window))
+            window._item_clicked(window.items[1])
+            self.until(lambda: window.current is window.entries[1] and window.entries[1].prepared)
+        self.assertEqual([p.obs_id for p in window.ready], [1])
+        act(window)
+        window._toggle_run()
+        self.until(lambda: self.settled(window))
+        return self.store.get("inat", LOGIN, 1).status
+
+    def test_a_waiting_one_that_the_user_names_first(self):
+        outcome = self.beaten_to_it(lambda window: window._apply(window.entries[1], WRONG))
+        self.assertEqual((outcome, self.inat.mine(1)), (status.APPROVED, [("Amanita pantherina", True)]))
+        self.assertEqual(len(self.inat.writes), 1)
+
+    def test_a_waiting_one_that_the_user_skips_first(self):
+        outcome = self.beaten_to_it(lambda window: window._skip())
+        self.assertEqual((outcome, self.inat.writes), (status.SKIPPED, []))
+
     def test_a_recent_id_is_deleted_and_replaced(self):
         window = self.start({1: GOOD}, observation(1, its(1)))
         self.until(lambda: self.settled(window))
@@ -629,7 +716,7 @@ class MOWindowTests(WindowCase):
         window.writes.waitForDone(5000)
         row = self.store.get("mo", LOGIN, 1)
         self.assertEqual((self.names(), row.status), ([], status.NEEDS_REVIEW))
-        self.assertEqual((row.write_ref, row.posted_at), ({}, None))
+        self.assertEqual((row.write_ref, row.posted_at), ({"tried": True}, None))
 
     def test_reopening_during_a_removal_shows_it(self):
         window, gate = self.held_removal()
@@ -726,7 +813,7 @@ class MOWindowTests(WindowCase):
         window = self.start()
         self.mo.refuse = MOAPIError("namings", 422, "no")
         self.until(lambda: window.problems)
-        self.assertEqual(self.store.get("mo", LOGIN, 1).write_ref, {})
+        self.assertEqual(self.store.get("mo", LOGIN, 1).write_ref, {"tried": True})
 
     def test_an_unconfirmed_name_goes_back_for_review(self):
         window = self.unconfirmed()

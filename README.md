@@ -459,6 +459,10 @@ being posted, and the next observation appears once the site has confirmed it, s
 your time to object. The others are set aside. After the number of automatic IDs you
 chose, a sound plays and the ones set aside come up for you to decide.
 
+A run starts with the review list: observations there that look good enough by now are read
+and judged again, and posted before any new ones. They count toward the number you chose.
+One whose ID failed to post, or was taken back, is always left to you.
+
 | Key | Action |
 | --- | --- |
 | `Space` | Pause or continue; after a run, identify more |
