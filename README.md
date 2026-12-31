@@ -685,7 +685,9 @@ do not prevent later reviews from being reached.
 The autovalidated name is read from `Provisional Species Name`, falling back to
 `Species Name Override` when only that is set, and is matched to an iNaturalist taxon **by
 exact name only**. Autocomplete's near misses are never accepted, because a wrong match
-would post a wrong identification. A name with no matching taxon usually means the
+would post a wrong identification. Varieties and forms are looked up as iNaturalist
+spells them (*Amanita muscaria guessowii*, without "var."), and when a species and a
+complex have the same name, the species is used. A name with no matching taxon usually means the
 provisional name has not been created on iNaturalist yet. Those observations can never be
 posted to, and the **Skip observations whose autovalidated name is not on iNaturalist yet**
 checkbox controls whether they are skipped quietly or listed afterwards so the missing names

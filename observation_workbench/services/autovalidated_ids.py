@@ -182,6 +182,19 @@ def normalize_taxon_name(value: str) -> str:
     return " ".join(tokens)
 
 
+_VARIETY = re.compile(
+    r"^([A-Za-z][a-z]+ [a-z][a-z-]+) (?:var|v|subsp|ssp|forma|form|f)\.? (?=[a-z])"
+)
+
+
+def without_variety_rank(name: str) -> str:
+    """iNaturalist's spelling: Amanita muscaria guessowii, with no "var." or "f.".
+
+    Searching iNaturalist for the name with its rank finds nothing.
+    """
+    return _VARIETY.sub(r"\1 ", " ".join((name or "").split()))
+
+
 def _field_suggested_name(obs: StudyObservation) -> str:
     """Return the name the observation fields say the sequence supports.
 
@@ -434,7 +447,8 @@ class TaxonNameResolver:
     ``Clavaria sp. 'fragilis-PNW03'`` returns ``Clavaria lumbriciformis`` -- so a
     result is accepted only when its normalized name equals the normalized query.
     Anything else is treated as "this name does not exist on iNaturalist yet",
-    which is the case the caller is allowed to skip. Lookups are memoized per
+    which is the case the caller is allowed to skip. A complex often has the same
+    name as a species in it, and then the species is meant. Lookups are memoized per
     scan, because the same provisional name recurs across many observations.
     """
 
@@ -456,6 +470,7 @@ class TaxonNameResolver:
     def resolve(self, name: str) -> Optional[StudyTaxon]:
         if self._is_cancelled and self._is_cancelled():
             return None
+        name = without_variety_rank(name)
         wanted = normalize_taxon_name(name)
         if not wanted:
             return None
@@ -478,7 +493,7 @@ class TaxonNameResolver:
     def _lookup(self, name: str, wanted: str) -> Optional[StudyTaxon]:
         try:
             raw = self._client.get_taxa_autocomplete(
-                name.strip(), per_page=self._per_page
+                name, per_page=self._per_page
             )
         except Exception as exc:
             if self._is_cancelled and self._is_cancelled():
@@ -487,6 +502,7 @@ class TaxonNameResolver:
                 raise
             log.warning("Taxon autocomplete failed for an autovalidated name: %s", exc)
             raise TaxonLookupFailed("Taxon autocomplete could not be read") from exc
+        complex_taxon = None
         for raw_taxon in raw.get("results") or []:
             if not isinstance(raw_taxon, dict):
                 continue
@@ -495,9 +511,12 @@ class TaxonNameResolver:
             taxon = parse_taxon(raw_taxon)
             if taxon is None or not taxon.taxon_id:
                 continue
-            if normalize_taxon_name(taxon.name) == wanted:
+            if normalize_taxon_name(taxon.name) != wanted:
+                continue
+            if taxon.rank != "complex":
                 return taxon
-        return None
+            complex_taxon = complex_taxon or taxon
+        return complex_taxon
 
 
 def _ancestry_ids(ancestry: str) -> List[int]:
@@ -961,6 +980,9 @@ def _shortlist_page(
         if (
             (skip_matching_consensus or obs.quality_grade.casefold() == "research")
             and current is not None
+            # It may be the species of the same name that is meant. The taxon IDs
+            # are compared later.
+            and current.rank != "complex"
             and normalize_taxon_name(current.name) == normalize_taxon_name(suggested)
         ):
             stats.skipped_consensus_already_matches += 1

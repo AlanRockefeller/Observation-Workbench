@@ -27,6 +27,7 @@ from observation_workbench.services.autovalidated_ids import (
     AUTOVALIDATION_COMMENT_MARKER,
     AUTOVALIDATOR_LOGIN,
     normalize_taxon_name,
+    without_variety_rank,
 )
 from observation_workbench.services.mycomap_barcodes import name_kind, tidy_name
 from observation_workbench.services.vision_bulk_id import gate_block_message
@@ -197,7 +198,6 @@ class Assessment:
 # ---------------------------------------------------------------------------
 
 _BARE_CODE = re.compile(r"^([A-Z][a-z]+) sp[-. ]+([A-Z]+[A-Za-z]*-?\d+[a-z]?)$")
-_VARIETY = re.compile(r"^([A-Z][a-z]+ [a-z][a-z-]+) (?:var|v|subsp|ssp|forma|form|f)\.? (?=[a-z])")
 _GROUP_LABEL = re.compile(r"(?<!\bsp)-[a-z]{2}\d{2}$")
 
 
@@ -213,7 +213,7 @@ def clean_name(name: str) -> str:
 
 def without_rank(name: str) -> str:
     """iNaturalist's spelling: Amanita muscaria guessowii, with no "var." or "f."."""
-    return _VARIETY.sub(r"\1 ", clean_name(name))
+    return without_variety_rank(clean_name(name))
 
 
 def with_ranks(name: str) -> list[str]:
