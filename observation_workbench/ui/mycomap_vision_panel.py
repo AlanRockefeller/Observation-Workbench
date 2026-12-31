@@ -184,6 +184,8 @@ def _result_html(result: dict[str, Any]) -> str:
     model = result.get("model")
     if isinstance(model, dict) and model.get("version"):
         metadata.append(f"model {html.escape(str(model.get('version')))}")
+    if result.get("answered_locally") is True:
+        metadata.append("answered on this computer")
     if result.get("cached") is True:
         metadata.append("kept answer")
     usage = result.get("usage")

@@ -717,6 +717,8 @@ class DNAVisionEngine:
     # The other site, to judge and later identify linked records there. None without
     # an account on it.
     other: Site | None = None
+    # Always vision.mycomap.org, never a local copy: these finds are barcoded, and
+    # those must be asked there (services/local_vision.py).
     vision: Any = field(default_factory=MycomapVisionClient)
     # Seconds to wait before the next Vision request, and a note that one started.
     vision_delay: Callable[[], float] = lambda: 0.0

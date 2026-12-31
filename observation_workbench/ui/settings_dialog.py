@@ -187,6 +187,20 @@ class SettingsDialog(QDialog):
         )
         vision_help.setWordWrap(True)
         vision_form.addRow("", vision_help)
+        self._local_vision_edit = QLineEdit()
+        self._local_vision_edit.setPlaceholderText("None: always ask vision.mycomap.org")
+        self._local_vision_edit.setToolTip(
+            "A folder with a copy of Vision for this computer: serve_local.py, .venv and "
+            "local-api.key.\nV and Vision Bulk Identify ask it first. It starts when needed "
+            "and stops after\n20 minutes without questions. Finds with a DNA barcode always "
+            "go to vision.mycomap.org."
+        )
+        local_browse = QPushButton("Browse…")
+        local_browse.clicked.connect(self._browse_local_vision)
+        local_row = QHBoxLayout()
+        local_row.addWidget(self._local_vision_edit)
+        local_row.addWidget(local_browse)
+        vision_form.addRow("Local copy of Vision:", local_row)
         layout.addWidget(vision_group)
 
         # Buttons
@@ -208,6 +222,7 @@ class SettingsDialog(QDialog):
         self._scroll_speed_spin.setValue(s.scroll_speed_multiplier)
         self._common_names_cb.setChecked(s.show_common_names)
         self._vision_token_edit.setText(s.mycomap_vision_token)
+        self._local_vision_edit.setText(s.local_vision_folder)
 
     def _save_and_accept(self) -> None:
         s = self._settings
@@ -220,8 +235,16 @@ class SettingsDialog(QDialog):
         s.scroll_speed_multiplier = self._scroll_speed_spin.value()
         s.show_common_names = self._common_names_cb.isChecked()
         s.mycomap_vision_token = self._vision_token_edit.text()
+        s.local_vision_folder = self._local_vision_edit.text()
         s.sync()
         self.accept()
+
+    def _browse_local_vision(self) -> None:
+        d = QFileDialog.getExistingDirectory(
+            self, "Select the local copy of Vision", self._local_vision_edit.text()
+        )
+        if d:
+            self._local_vision_edit.setText(d)
 
     def _browse_cache_dir(self) -> None:
         d = QFileDialog.getExistingDirectory(

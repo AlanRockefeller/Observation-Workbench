@@ -790,6 +790,16 @@ class AppSettings:
             self._s.remove("auth/mycomap_vision_token")
         self.sync()
 
+    @property
+    def local_vision_folder(self) -> str:
+        """Folder of a local copy of Vision (services/local_vision.py), or ""."""
+        return self._s.value("vision/local_folder", "", type=str).strip()
+
+    @local_vision_folder.setter
+    def local_vision_folder(self, value: str) -> None:
+        self._s.setValue("vision/local_folder", str(value or "").strip())
+        self.sync()
+
     # DNA linking stores only UI preferences here. Durable scan/review/write
     # state lives independently in dna_linking.db.
     @property

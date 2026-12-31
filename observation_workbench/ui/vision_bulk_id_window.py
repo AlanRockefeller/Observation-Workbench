@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from observation_workbench.api.mycomap_vision import MycomapVisionClient
 from observation_workbench.services import vision_bulk_id as vision
 from observation_workbench.services.identification_guard import (
     SKIP_DNA_BARCODE,
@@ -33,6 +34,7 @@ from observation_workbench.services.identification_guard import (
     user_current_identifications,
 )
 from observation_workbench.services.local_taxonomy import shared_local_taxonomy
+from observation_workbench.services.local_vision import shared_local_vision
 from observation_workbench.services.visual_bulk_id import observation_has_dna_barcode
 from observation_workbench.ui.identify_window import (
     _MYCOMAP_VISION_POOL,
@@ -48,7 +50,9 @@ from observation_workbench.ui.visual_bulk_thumbnails import (
 class _VisionPacing:
     """Shared by all grids and prefetched batches on the GUI thread."""
 
-    def __init__(self):
+    def __init__(self, per_minute=14, gap=1.0):
+        self.per_minute = per_minute
+        self.gap = gap
         self.starts = deque()
         self.cooldown = 0.0
 
@@ -58,10 +62,10 @@ class _VisionPacing:
             self.starts.popleft()
         # Leave headroom for interactive requests in the Identify viewer.
         until = self.cooldown
-        if len(self.starts) >= 14:
+        if len(self.starts) >= self.per_minute:
             until = max(until, self.starts[0] + 61)
         if self.starts:
-            until = max(until, self.starts[-1] + 1.0)
+            until = max(until, self.starts[-1] + self.gap)
         return max(0.0, until - now)
 
     def defer(self, seconds):
@@ -69,6 +73,9 @@ class _VisionPacing:
 
 
 _pacing = _VisionPacing()
+# The local copy has no limit of its own, but reads each observation twice from iNaturalist,
+# which asks for no more than about 60 requests a minute.
+_local_pacing = _VisionPacing(per_minute=28, gap=2.0)
 
 
 def _unseen_page(fetch, db, login, cursor, cancelled):
@@ -106,7 +113,10 @@ class _Batch(QObject):
         self.previous = previous is not None
         self.page = None
         self.error = ""
-        self.waiting = deque()
+        self.waiting = deque()  # for vision.mycomap.org
+        self.local = shared_local_vision(window.settings.local_vision_folder)
+        self.local_waiting = deque()  # for the local copy, then for vision.mycomap.org
+        self.local_running = set()
         self.running = {}
         self.verdicts = {}
         self.usage = ""
@@ -146,7 +156,9 @@ class _Batch(QObject):
 
     @property
     def ready(self):
-        return self.page is not None and not self.waiting and not self.running
+        return self.page is not None and not (
+            self.waiting or self.local_waiting or self.running
+        )
 
     @Slot(int, str, str)
     def _failed(self, generation, kind, message):
@@ -165,6 +177,8 @@ class _Batch(QObject):
                 self.verdicts[obs.obs_id] = vision.verdict_from_result(result)
             elif not obs.photos:
                 self.verdicts[obs.obs_id] = vision.VisionVerdict(blocked="No photos")
+            elif self.local is not None and not observation_has_dna_barcode(obs):
+                self.local_waiting.append(obs.obs_id)
             else:
                 self.waiting.append(obs.obs_id)
         self._pump()
@@ -174,40 +188,62 @@ class _Batch(QObject):
             return
         self.timer.stop()
         self.pause_seconds = 0
-        while self.waiting and len(self.running) < 2:
-            if self.quota.is_set() or self.invalidated.is_set() or not self.token:
-                message = (
-                    "Vision allowance exhausted"
-                    if self.quota.is_set()
-                    else "Vision token changed or missing · Reload"
-                )
-                self.failed_ids.update(self.waiting)
-                while self.waiting:
-                    self.verdicts[self.waiting.popleft()] = vision.VisionVerdict(
-                        blocked=message
+        while (self.local_waiting or self.waiting) and len(self.running) < 2:
+            delays = []
+            if self.local_waiting:
+                delays.append(_local_pacing.delay())
+                if not delays[-1]:
+                    _local_pacing.starts.append(monotonic())
+                    self._ask_local(self.local_waiting.popleft())
+                    continue
+            if self.waiting:
+                if self.quota.is_set() or self.invalidated.is_set() or not self.token:
+                    message = (
+                        "Vision allowance exhausted"
+                        if self.quota.is_set()
+                        else "Vision token changed or missing · Reload"
                     )
-                break
-            delay = _pacing.delay()
-            if delay:
-                self.pause_seconds = ceil(delay) if delay > 1 else 0
-                self.timer.start(max(1, min(1000, ceil(delay * 1000))))
-                break
-            _pacing.starts.append(monotonic())
-            oid = self.waiting.popleft()
-            worker = _MycomapVisionWorker(
-                oid,
-                self.token,
-                stop_events=(self.cancelled, self.invalidated, self.quota),
-            )
-            self.running[oid] = worker.signals
-            worker.signals.loaded.connect(self._answer)
-            worker.signals.failed.connect(self._error)
-            _MYCOMAP_VISION_POOL.start(worker)
+                    self._give_up_waiting(vision.VisionVerdict(blocked=message))
+                    continue
+                delays.append(_pacing.delay())
+                if not delays[-1]:
+                    _pacing.starts.append(monotonic())
+                    self._ask_live(self.waiting.popleft())
+                    continue
+            delay = min(delays)
+            self.pause_seconds = ceil(delay) if delay > 1 and not self.local_waiting else 0
+            self.timer.start(max(1, min(1000, ceil(delay * 1000))))
+            break
         self.changed.emit()
+
+    def _ask_local(self, oid):
+        self.local_running.add(oid)
+        self._ask(oid, self.local.identify_inat, (self.cancelled,))
+
+    def _ask_live(self, oid):
+        self._ask(
+            oid,
+            partial(MycomapVisionClient().identify_inat, token=self.token),
+            (self.cancelled, self.invalidated, self.quota),
+        )
+
+    def _ask(self, oid, lookup, stop_events):
+        worker = _MycomapVisionWorker(oid, lookup, stop_events=stop_events)
+        self.running[oid] = worker.signals
+        worker.signals.loaded.connect(self._answer)
+        worker.signals.failed.connect(self._error)
+        _MYCOMAP_VISION_POOL.start(worker)
+
+    def _give_up_waiting(self, verdict):
+        """No more answers from vision.mycomap.org; the local copy can still go on."""
+        self.failed_ids.update(self.waiting)
+        while self.waiting:
+            self.verdicts[self.waiting.popleft()] = verdict
 
     @Slot(int, object)
     def _answer(self, oid, result):
         self.running.pop(oid)
+        self.local_running.discard(oid)
         vision.remember_result(oid, result)
         self.usage = vision.usage_text(result) or self.usage
         self.verdicts[oid] = vision.verdict_from_result(result)
@@ -216,6 +252,11 @@ class _Batch(QObject):
     @Slot(int, object)
     def _error(self, oid, error):
         self.running.pop(oid)
+        if oid in self.local_running:
+            self.local_running.discard(oid)
+            self.waiting.append(oid)
+            self._pump()
+            return
         status = getattr(error, "status_code", None)
         if getattr(error, "code", "") == "quota_exceeded":
             self.quota.set()
@@ -232,9 +273,7 @@ class _Batch(QObject):
         verdict = vision.VisionVerdict(blocked=str(error))
         self.verdicts[oid] = verdict
         if status in (401, 402, 403, 429):
-            self.failed_ids.update(self.waiting)
-            while self.waiting:
-                self.verdicts[self.waiting.popleft()] = verdict
+            self._give_up_waiting(verdict)
         self._pump()
 
 

@@ -440,6 +440,24 @@ The upper-right **Prefetch** control sets how many batches to analyze ahead
 use your Vision allowance even if you stop early. Prefetching alone never
 marks an observation reviewed or posts an ID.
 
+### A local copy of Vision
+
+If you have a copy of MycoMap Vision on your computer, put its folder under **Settings →
+MycoMap Vision → Local copy of Vision**. `V` and MycoMap Vision Bulk Identify then ask it
+first, which uses no allowance, and ask vision.mycomap.org only when it can't answer. The
+Vision panel says “answered on this computer” when it did.
+
+- The folder needs `serve_local.py` (Vision's API v1 on `127.0.0.1`, at the port in the
+  `PORT` variable), its `.venv/bin/python`, and `local-api.key`.
+- The app starts it at the first question, and vision.mycomap.org answers until it has
+  loaded. It takes about 10 GB of memory, so the app stops it after 20 minutes without
+  questions and on exit. If it is already running, the app uses it and leaves it running.
+- **Observations with a DNA barcode always go to vision.mycomap.org**, as do those the
+  local copy refuses because they have other DNA data or may be going to be sequenced.
+  DNA + Vision ID therefore never uses the local copy.
+- Bulk Identify asks the local copy every two seconds, because each question reads the
+  observation from iNaturalist.
+
 ### DNA + Vision ID
 
 **Action → DNA + Vision ID…** (or its card on the start page) looks through
