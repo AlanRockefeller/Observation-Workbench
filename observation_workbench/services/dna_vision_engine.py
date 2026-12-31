@@ -88,6 +88,7 @@ _DETAIL_BATCH = 20
 _MAX_SEQUENCES = 6
 _MAX_FAILURES_IN_A_ROW = 3
 _VISION_RETRIES = 4
+_OUTAGE_PAUSE = 10  # seconds, doubled each time: about two and a half minutes in all
 
 _ITS_LOCUS = re.compile(r"\bITS[12]?\b|internal transcribed", re.IGNORECASE)
 _MO_URL = re.compile(
@@ -1006,7 +1007,11 @@ class DNAVisionEngine:
     def ask_vision(
         self, obs_id: int, cancelled: Cancelled, *, source: str = ""
     ) -> dict[str, Any]:
-        """Vision's answer: ours from before, one it kept, or a new one."""
+        """Vision's answer: ours from before, one it kept, or a new one.
+
+        Waits out a restart of the server. If it stays away longer, :class:`EngineBlocked`
+        stops the run, and the observation keeps its place in the queue.
+        """
         source = source or self.site.source
         with self._vision_lock:
             asking = self._asking.setdefault((source, obs_id), threading.Lock())
@@ -1019,13 +1024,15 @@ class DNAVisionEngine:
         if stored is not None:
             return stored
         result = None
+        check_kept = True
         for attempt in range(_VISION_RETRIES + 1):
             token = self.vision_token()
             if not token:
                 raise EngineBlocked("Add your MycoMap Vision token under Settings → MycoMap Vision.")
             try:
-                if attempt == 0:
+                if check_kept:
                     result = self.vision.kept_answer(source, obs_id, token)
+                    check_kept = False
                 if result is None:
                     self._take_turn(cancelled)
                     result = self.vision.identify(source, obs_id, token)
@@ -1033,10 +1040,21 @@ class DNAVisionEngine:
             except MycomapVisionError as exc:
                 if exc.code == "quota_exceeded" or exc.status_code in {401, 402, 403}:
                     raise EngineBlocked(str(exc)) from exc
-                if exc.status_code not in {429, 503} or attempt == _VISION_RETRIES:
+                outage = exc.code == "unreachable" or exc.status_code in {502, 504}
+                if outage and attempt == _VISION_RETRIES:
+                    raise EngineBlocked(str(exc)) from exc
+                if not outage and (
+                    exc.status_code not in {429, 503} or attempt == _VISION_RETRIES
+                ):
                     raise
-                pause = max(5, min(exc.retry_after_seconds or 30, 120))
-                self.events.progress(f"MycoMap Vision is busy; trying again in {pause} s…")
+                if outage:
+                    # It may have answered before the connection broke. Its kept answer is
+                    # free; asking anew would use the allowance twice.
+                    check_kept = True
+                    pause, trouble = _OUTAGE_PAUSE * 2**attempt, "can't be reached"
+                else:
+                    pause, trouble = max(5, min(exc.retry_after_seconds or 30, 120)), "is busy"
+                self.events.progress(f"MycoMap Vision {trouble}; trying again in {pause} s…")
                 self._wait(pause, cancelled)
         assert result is not None
         self.events.usage(result)

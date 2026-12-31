@@ -96,7 +96,7 @@ class MycomapVisionClient:
                 json=json,
                 timeout=timeout,
             )
-        except httpx.TimeoutException as exc:
+        except (httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout) as exc:
             raise MycomapVisionError(
                 "MycoMap Vision did not answer before the request timed out."
             ) from exc

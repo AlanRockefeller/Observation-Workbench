@@ -85,6 +85,20 @@ class LocalFirstTests(unittest.TestCase):
         self.assertEqual([a[0] for a in asked], ["local", "live"])
         self.start.assert_called_once()
 
+    def test_a_dropped_connection_is_told_from_a_slow_answer(self):
+        for error, code in (
+            (httpx.ConnectTimeout("t"), "unreachable"),
+            (httpx.RemoteProtocolError("closed"), "unreachable"),
+            (httpx.ReadTimeout("t"), ""),
+        ):
+            with (
+                self.subTest(type(error).__name__),
+                mock.patch.object(mycomap_vision.httpx, "request", side_effect=error),
+                self.assertRaises(MycomapVisionError) as caught,
+            ):
+                MycomapVisionClient().identify_inat(5, "token")
+            self.assertEqual(caught.exception.code, code)
+
     def test_a_missing_key_file_goes_to_the_live_site(self):
         (self.local.folder / "local-api.key").unlink()
         _result, asked = self.ask(response(200, dict(ANSWER)))

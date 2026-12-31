@@ -508,6 +508,10 @@ correct something, but nothing is ever posted from the background: only the obse
 screen is identified. Working ahead uses your Vision allowance early, not more of it, as
 the answers are kept. While no run is going, at most 20 more are prepared.
 
+**When Vision can't be reached**, for example while its server restarts, the app tries again
+for about two and a half minutes. If that isn't enough, the run stops once what was already
+prepared is posted. Press `Space` to go on; no observation is passed over.
+
 **When an ID can't be posted**, the run stops with an alarm and shows the observation with
 a red bar that says what went wrong. `R` tries again, `Esc` leaves it on the review list
 and goes on, and any other choice (another name, skip) settles it too.

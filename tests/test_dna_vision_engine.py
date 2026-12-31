@@ -196,6 +196,47 @@ class INatEngineTests(EngineCase):
         seen.answers[1] = GOOD
         self.assertEqual(engine.next(running).obs_id, 1)
 
+    def outage(self, failures, *, kept_after=None):
+        """An engine whose Vision breaks off that many times, and the pauses it makes."""
+        seen = FakeVision({1: GOOD, 2: GOOD, 3: GOOD, 4: GOOD})
+        errors = [
+            MycomapVisionError("Bad gateway", status_code=502),
+            MycomapVisionError("Gateway timeout", status_code=504),
+            MycomapVisionError("Unreachable", code="unreachable"),
+        ]
+        broken = [errors[i % 3] for i in range(failures)]
+        identify = seen.identify
+
+        def ask(source, obs_id, token):
+            if broken:
+                seen.kept.update(kept_after or {})
+                raise broken.pop(0)
+            return identify(source, obs_id, token)
+
+        seen.identify = ask
+        engine = self.engine(self.site(*(observation(i, its(i)) for i in range(1, 5))), seen)
+        pauses = []
+        engine._wait = lambda seconds, _cancelled: pauses.append(seconds)
+        return engine, seen, pauses
+
+    def test_a_restart_of_the_server_is_waited_out(self):
+        engine, _seen, pauses = self.outage(3)
+        self.assertEqual([p.obs_id for p in self.drain(engine)], [4, 3, 2, 1])
+        self.assertEqual((pauses, self.passed), ([10, 20, 40], []))
+
+    def test_an_answer_kept_during_the_outage_is_not_asked_for_again(self):
+        engine, seen, _pauses = self.outage(1, kept_after={4: GOOD})
+        self.assertEqual(engine.next(running).obs_id, 4)
+        self.assertEqual(seen.asked, [])
+
+    def test_a_long_outage_stops_and_loses_nothing(self):
+        engine, _seen, pauses = self.outage(5)
+        with self.assertRaises(EngineBlocked):
+            engine.next(running)
+        self.assertEqual(pauses, [10, 20, 40, 80])
+        self.assertEqual([p.obs_id for p in self.drain(engine)], [4, 3, 2, 1])
+        self.assertEqual(self.passed, [])
+
     def test_one_failure_is_passed_over_and_left_for_another_run(self):
         seen = FakeVision({2: MycomapVisionError("Timed out"), 1: GOOD})
         engine = self.engine(self.site(observation(1, its(1)), observation(2, its(2))), seen)
