@@ -463,6 +463,10 @@ A run starts with the review list: observations there that look good enough by n
 and judged again, and posted before any new ones. They count toward the number you chose.
 One whose ID failed to post, or was taken back, is always left to you.
 
+Each site gets its own spelling of a variety or form: *Amanita muscaria guessowii* on
+iNaturalist, *Amanita muscaria* var. *guessowii* on Mushroom Observer. When iNaturalist has
+a species and a complex with the same name, such as *Tubaria furfuracea*, the species is used.
+
 | Key | Action |
 | --- | --- |
 | `Space` | Pause or continue; after a run, identify more |

@@ -1754,9 +1754,9 @@ class DNAVisionWindow(QMainWindow):
                     self._tell(f"{problem}, so your ID on {mirror.where} is being removed.")
                 return
             mirror.busy = ""
-            mine = [r.name for r in subject.my_identifications]
+            mine = [r.label for r in subject.my_identifications]
             # An unconfirmed one of ours goes on to be settled, so that it can be undone.
-            if any(same_name(n, name) for n in mine) and not self._pending(mirror):
+            if subject.already_mine(name, lambda: target) and not self._pending(mirror):
                 mirror.status, mirror.note = status.ALREADY, ""
                 if not self.store.known_ids(mirror.source, mirror.account, [mirror.obs_id]):
                     self._save(mirror, status=status.ALREADY)

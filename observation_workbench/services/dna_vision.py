@@ -74,10 +74,16 @@ class Remark:
     current: bool = True
     disagreement: bool = False
     is_mine: bool = False
+    rank: str = ""  # iNaturalist only
 
     @property
     def is_identification(self) -> bool:
         return bool(self.name)
+
+    @property
+    def label(self) -> str:
+        """The name, told apart from the species that a complex is named after."""
+        return f"{self.name} (complex)" if self.rank == "complex" else self.name
 
 
 @dataclass(frozen=True)
@@ -115,6 +121,19 @@ class Subject:
     @property
     def my_identifications(self) -> tuple[Remark, ...]:
         return tuple(r for r in self.remarks if r.is_identification and r.is_mine and r.current)
+
+    def already_mine(self, name: str, find_target: Callable[[], Target | None]) -> bool:
+        """Whether you gave it this name. The complex isn't the species of the same name,
+        so only for a complex is the name's own record needed."""
+        return any(
+            same_name(r.name, name)
+            and (
+                r.rank != "complex"
+                or (target := find_target()) is None
+                or target.taxon_id == r.taxon_id
+            )
+            for r in self.my_identifications
+        )
 
 
 @dataclass(frozen=True)
@@ -162,7 +181,7 @@ class Assessment:
         }
 
     @classmethod
-    def from_json(cls, raw: Mapping[str, Any]) -> "Assessment":
+    def from_json(cls, raw: Mapping[str, Any]) -> Assessment:
         return cls(
             score=int(raw.get("score") or 0),
             lines=tuple(ScoreLine(str(a), int(b)) for a, b in raw.get("lines") or ()),
@@ -178,6 +197,7 @@ class Assessment:
 # ---------------------------------------------------------------------------
 
 _BARE_CODE = re.compile(r"^([A-Z][a-z]+) sp[-. ]+([A-Z]+[A-Za-z]*-?\d+[a-z]?)$")
+_VARIETY = re.compile(r"^([A-Z][a-z]+ [a-z][a-z-]+) (?:var|v|subsp|ssp|forma|form|f)\.? (?=[a-z])")
 _GROUP_LABEL = re.compile(r"(?<!\bsp)-[a-z]{2}\d{2}$")
 
 
@@ -189,6 +209,20 @@ def clean_name(name: str) -> str:
         text = f"{bare[1]} sp. '{bare[2]}'"
     # Vision's internal groups of one species ("Amanita muscaria-ca02").
     return tidy_name(_GROUP_LABEL.sub("", text))
+
+
+def without_rank(name: str) -> str:
+    """iNaturalist's spelling: Amanita muscaria guessowii, with no "var." or "f."."""
+    return _VARIETY.sub(r"\1 ", clean_name(name))
+
+
+def with_ranks(name: str) -> list[str]:
+    """Mushroom Observer's possible spellings of a variety written without its rank."""
+    cleaned = clean_name(name)
+    words = cleaned.split()
+    if len(words) != 3 or name_kind(cleaned) != "species":
+        return [cleaned]
+    return [f"{words[0]} {words[1]} {rank} {words[2]}" for rank in ("var.", "f.", "subsp.")]
 
 
 def name_key(name: str) -> str:
@@ -577,7 +611,7 @@ def assess(
     # 4. Things only a person should settle.
     mine = subject.my_identifications
     if mine:
-        reasons.append("You already identified this as " + ", ".join(r.name for r in mine))
+        reasons.append("You already identified this as " + ", ".join(r.label for r in mine))
     if name and target is None:
         reasons.append(target_problem or f"{name} isn't on {SOURCE_LABELS[subject.source]}")
     elif target is not None and target.disagreement:

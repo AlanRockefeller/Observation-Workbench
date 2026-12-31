@@ -8,9 +8,12 @@ from pathlib import Path
 from unittest import mock
 
 from dna_vision_fakes import (
+    GUESSOWII,
     LOGIN,
     MUSCARIA,
     PANTHERINA,
+    TUBARIA,
+    TUBARIA_COMPLEX,
     FakeGenBank,
     FakeINat,
     FakeMO,
@@ -121,6 +124,39 @@ class INatEngineTests(EngineCase):
         self.assertIsNone(engine.next(running))
         engine.restart()
         self.assertEqual(engine.next(running).obs_id, 99)
+
+    def test_a_variety_is_found_without_its_rank(self):
+        site = self.site(observation(1, its(1)))
+        name = "Amanita muscaria var. guessowii"
+        (prepared,) = self.drain(self.engine(site, FakeVision({1: vision((name, 0.8))}), dna(name)))
+        self.assertEqual((prepared.target.taxon_id, prepared.target.name), (GUESSOWII["id"], GUESSOWII["name"]))
+        self.assertTrue(prepared.assessment.automatic, prepared.assessment.review_reasons)
+
+    def test_the_species_rather_than_the_complex_of_the_same_name(self):
+        site = self.site(observation(1, its(1), TUBARIA_COMPLEX))
+        name = TUBARIA["name"]
+        (prepared,) = self.drain(self.engine(site, FakeVision({1: vision((name, 0.8))}), dna(name)))
+        self.assertEqual((prepared.target.taxon_id, prepared.target.rank), (TUBARIA["id"], "species"))
+        self.assertIsNone(prepared.target.disagreement)
+        self.assertTrue(prepared.assessment.automatic, prepared.assessment.review_reasons)
+
+    def test_a_complex_without_a_species_of_its_name_is_still_found(self):
+        site = self.site(observation(1, its(1)))
+        subject = site.load([1], running)[1]
+        with mock.patch.object(self.inat, "get_taxa_autocomplete", return_value={"results": [TUBARIA_COMPLEX]}):
+            self.assertEqual(site.resolve(TUBARIA["name"], subject, running)[0].taxon_id, TUBARIA_COMPLEX["id"])
+
+    def test_your_id_of_the_complex_isnt_the_species(self):
+        name = TUBARIA["name"]
+        site = self.site(
+            observation(1, its(1), identifications=[ident(LOGIN, TUBARIA_COMPLEX)]),
+            observation(2, its(2), identifications=[ident(LOGIN, TUBARIA)]),
+        )
+        (prepared,) = self.drain(self.engine(site, FakeVision({1: vision((name, 0.8))}), dna(name)))
+        self.assertEqual((prepared.obs_id, prepared.target.taxon_id), (1, TUBARIA["id"]))
+        self.assertFalse(prepared.assessment.automatic)
+        self.assertIn("(complex)", " ".join(prepared.assessment.review_reasons))
+        self.assertEqual([p[:2] for p in self.passed], [(2, status.ALREADY)])
 
     def test_your_own_matching_id_is_passed_over_without_vision(self):
         mine = observation(1, its(1), identifications=[ident(LOGIN, MUSCARIA)])
@@ -299,6 +335,12 @@ class MOEngineTests(EngineCase):
         )
         self.assertEqual(self.drain(self.engine(self.site(voted), FakeVision({}))), [])
         self.assertEqual(self.passed[0][1], status.ALREADY)
+
+    def test_a_variety_spelled_as_on_inaturalist(self):
+        site = self.site(mo_observation(1, [{"id": 1, "bases": its(1)}]))
+        subject = site.load([1], running)[1]
+        self.mo.name_records.append(mo_name(31, "Amanita muscaria var. guessowii"))
+        self.assertEqual(site.resolve("Amanita muscaria guessowii", subject, running)[0].taxon_id, 31)
 
     def test_deprecated_and_missing_names(self):
         site = self.site(mo_observation(1, [{"id": 1, "bases": its(1)}]))

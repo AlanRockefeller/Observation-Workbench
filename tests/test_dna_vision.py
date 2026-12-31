@@ -15,8 +15,11 @@ from observation_workbench.services.dna_vision import (
     clean_name,
     is_autovalidation,
     mentions_sequence_trouble,
+    name_key,
     same_fungus,
     same_name,
+    with_ranks,
+    without_rank,
 )
 
 MUSCARIA = Target(1001, "Amanita muscaria", "species", (47170, 1000))
@@ -48,6 +51,18 @@ class NameTests(unittest.TestCase):
             self.assertTrue(same_name(a, b), (a, b))
         self.assertFalse(same_name("Amanita sp. 'IN57'", "Amanita sp. 'IN58'"))
         self.assertEqual(clean_name('Lactifluus "subvellereus-IN02"'), "Lactifluus sp. 'subvellereus-IN02'")
+
+    def test_each_site_spells_varieties_its_own_way(self):
+        for name in ("Amanita muscaria var. guessowii", "Amanita muscaria f. guessowii",
+                     "Amanita muscaria subsp. guessowii", "Amanita muscaria guessowii"):
+            self.assertEqual(without_rank(name), "Amanita muscaria guessowii")
+        for name in ("Amanita muscaria", "Amanita sp. 'IN57'", "Amanita"):
+            self.assertEqual(without_rank(name), name)
+            self.assertEqual(with_ranks(name), [name])
+        self.assertIn("Amanita muscaria var. guessowii", with_ranks("Amanita muscaria guessowii"))
+        self.assertEqual(with_ranks("Amanita muscaria f. alba"), ["Amanita muscaria f. alba"])
+        self.assertEqual(with_ranks("Agaricus caribaeus group"), ["Agaricus caribaeus group"])
+        self.assertNotEqual(name_key("Agaricus caribaeus group"), name_key("Agaricus caribaeus"))
 
 
 class ScoreTests(unittest.TestCase):
@@ -106,6 +121,18 @@ class ScoreTests(unittest.TestCase):
     def test_a_variety_agrees_with_its_species(self):
         result = score(barcode=dna("Amanita muscaria subsp. flavivolvata"))
         self.assertTrue(result.agrees)
+
+    def test_a_variety_written_without_its_rank(self):
+        target = Target(1004, "Amanita muscaria guessowii", "variety", (47170, 1000, 1001))
+        for barcode, seen in (
+            ("Amanita muscaria var. guessowii", "Amanita muscaria guessowii"),
+            ("Amanita muscaria guessowii", "Amanita muscaria var. guessowii"),
+            ("Amanita muscaria guessowii", "Amanita muscaria"),
+        ):
+            result = score(barcode=dna(barcode), seen=vision((seen, 0.8)), target=target)
+            self.assertTrue(result.automatic, result.review_reasons)
+        group = score(barcode=dna("Amanita muscaria group"), seen=vision(("Amanita muscaria", 0.8)))
+        self.assertFalse(group.automatic)
 
     def test_split_weak_and_doubtful_barcodes(self):
         self.assertEqual(score(barcode=dna(votes=7, total=10)).score, 92 - 12)
